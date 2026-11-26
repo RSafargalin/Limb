@@ -519,11 +519,17 @@ actor StdioClientTransport: ClientTransport {
                 return Frame.error(id: id, error)
             }
         } catch .invalidEnvelope {
-            if profile.serverInitiatedRequests, let object = value.objectValue {
-                let hasResponse = object["result"] != nil || object["error"] != nil
+            guard let object = value.objectValue else { return nil }
+            let hasResponse = object["result"] != nil || object["error"] != nil
+            if hasResponse, object["method"] == nil {
+                // A response with a broken version can still identify its outgoing exchange.
+                if let id = object["id"].flatMap(RequestID.init(json:)) {
+                    await deliver(.protocolViolation(source: .channel, id: id), to: id)
+                }
+            } else if profile.serverInitiatedRequests {
                 let notificationEnvelope = object["jsonrpc"] == "2.0" && object["id"] == nil
                     && object["method"]?.stringValue != nil && !hasResponse
-                if (!hasResponse || object["method"] != nil) && !notificationEnvelope {
+                if !notificationEnvelope {
                     return Frame.error(id: nil, .invalidRequest("invalid JSON-RPC request envelope"))
                 }
             }

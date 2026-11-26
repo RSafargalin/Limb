@@ -88,7 +88,7 @@ import Testing
         try expectValidation(schema, "[1, 2, 3]", valid: isDraft7)
     }
 
-    @Test(arguments: ["[false]", "42"])
+    @Test(arguments: ["[false]", "42", "[]"])
     func draft7UsesTupleItemsAndIgnoresPrefixItems(prefixItems: String) throws {
         let schema = try compile("""
         {
@@ -105,7 +105,7 @@ import Testing
         try expectValidation(schema, #"["plant", 2, null]"#, valid: false)
     }
 
-    @Test(arguments: ["[false]", "42"])
+    @Test(arguments: ["[false]", "42", "[]"])
     func draft7UsesSingleItemsSchemaAndIgnoresPrefixItems(prefixItems: String) throws {
         let schema = try compile("""
         {

@@ -554,6 +554,67 @@ struct StdioClientOperationsTests {
         }
     }
 
+    @Test(
+        arguments: ["2025-11-25", "2026-07-28"],
+        ["missing", "wrong", "wrong-type", "malformed-result"]
+    )
+    func malformedReplyOnlyFailsItsActiveRequest(version: String, defect: String) async throws {
+        try await withOperationsPeer(version: version, script: #"""
+            receive; first=$frame
+            receive; second=$frame
+            if [ "$(extract "$first" params.name)" = "bad" ]; then
+                bad=$(wire_value id "$first"); good=$(wire_value id "$second")
+            else
+                bad=$(wire_value id "$second"); good=$(wire_value id "$first")
+            fi
+
+            printf '{"id":"never-issued","result":{}}\n'
+            printf '{"jsonrpc":"1.0","id":null,"error":{"code":-32700,"message":"uncorrelated"}}\n'
+            printf '{"jsonrpc":null,"id":[],"result":{}}\n'
+            printf '{"jsonrpc":"2.0","method":"notifications/example"}\n'
+            printf '{"jsonrpc":"1.0","method":"fixture/reverse","id":%s}\n' "$good"
+            printf '{"jsonrpc":"2.0","method":"fixture/reverse","id":%s,"result":{}}\n' "$good"
+            if [ "$version" = "2025-11-25" ]; then
+                for invalid in wrong-version mixed-envelope; do
+                    receive
+                    [ "$(extract "$frame" error.code)" = "-32600" ]
+                done
+                printf '{"jsonrpc":"2.0","method":"fixture/reverse","id":%s}\n' "$good"
+                receive
+                [ "$(wire_value id "$frame")" = "$good" ]
+                [ "$(extract "$frame" error.code)" = "-32601" ]
+            fi
+
+            case '\#(defect)' in
+                missing) printf '{"id":%s,"result":{}}\n' "$bad" ;;
+                wrong) printf '{"jsonrpc":"1.0","id":%s,"error":{"code":-32603,"message":"fixture"}}\n' "$bad" ;;
+                wrong-type) printf '{"jsonrpc":2,"id":%s,"result":{}}\n' "$bad" ;;
+                malformed-result)
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{},"error":{"code":-32603,"message":"fixture"}}\n' "$bad"
+                    ;;
+            esac
+            complete "$good" '"content":[{"type":"text","text":"survived"}]'
+            receive
+            [ "$(extract "$frame" method)" = "fixture/probe" ]
+            reply "$(wire_value id "$frame")" '{}'
+            while receive; do :; done
+            """#) { client, peer in
+            let affected = Task { try await client.callTool("bad", options: ordinaryRequest) }
+            let sibling = Task { try await client.callTool("good", options: ordinaryRequest) }
+
+            let result = try await sibling.value
+            #expect(result.value.content == [.text("survived")])
+            _ = try await client.request("fixture/probe", timeout: .seconds(5))
+            let unattributedErrors = try peer.requests().filter { $0["error"]?["code"] == -32600 }
+            let expectedCount = version == "2025-11-25" ? 2 : 0
+            #expect(unattributedErrors.count == expectedCount)
+            for error in unattributedErrors {
+                #expect(error["id"] == .null)
+            }
+            await #expect(throws: ClientError.protocolViolation(.unknown)) { try await affected.value }
+        }
+    }
+
     @Test func toolCatalogRejectsInvalidOrOverLimitSchemas() async throws {
         try await withOperationsPeer(script: #"""
             while receive; do
@@ -577,21 +638,32 @@ struct StdioClientOperationsTests {
                     output)
                         tool='{"name":"invalid-output","inputSchema":{"type":"object"},"outputSchema":{"type":"object","required":42}}'
                         ;;
+                    empty-prefix-items-input)
+                        tool='{"name":"invalid","inputSchema":{"type":"object","properties":{"a":{"type":"array","prefixItems":[]}}}}'
+                        ;;
+                    empty-prefix-items-output)
+                        tool='{"name":"invalid","inputSchema":{"type":"object"},"outputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"type":"array","prefixItems":[]}}}}'
+                        ;;
                     valid)
-                        tool='{"name":"valid","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema"}}'
+                        tool='{"name":"valid","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"a":{"type":"array","prefixItems":[{"type":"string"}]}}}}'
+                        ;;
+                    draft-07)
+                        tool='{"name":"draft-07","inputSchema":{"type":"object","$schema":"http://json-schema.org/draft-07/schema#","properties":{"a":{"type":"array","prefixItems":[]}}}}'
                         ;;
                     *) exit 1 ;;
                 esac
                 cached "$id" "$(printf '"tools":[%s]' "$tool")" 0 public
             done
             """#) { client, _ in
-            for cursor in ["nested", "dialect", "depth", "output"] {
+            for cursor in ["nested", "dialect", "depth", "output", "empty-prefix-items-input", "empty-prefix-items-output"] {
                 await expectInvalidResult("tools/list") {
                     try await client.listTools(cursor: cursor, options: ordinaryRequest)
                 }
             }
             let valid = try await client.listTools(cursor: "valid", options: ordinaryRequest)
             #expect(valid.value.items.map(\.name) == ["valid"])
+            let draft7 = try await client.listTools(cursor: "draft-07", options: ordinaryRequest)
+            #expect(draft7.value.items.map(\.name) == ["draft-07"])
         }
     }
 

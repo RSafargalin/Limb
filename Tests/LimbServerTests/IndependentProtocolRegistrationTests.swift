@@ -125,6 +125,7 @@ private let serverInfoKey = "io.modelcontextprotocol/serverInfo"
             ("dangling reference", ["type": "object", "properties": ["a": ["$ref": "#/$defs/missing"]]]),
             ("remote reference", ["type": "object", "properties": ["a": ["$ref": "https://example.com/schema.json"]]]),
             ("unsupported dialect", ["$schema": "http://json-schema.org/draft-03/schema#", "type": "object"]),
+            ("empty prefixItems", ["type": "object", "properties": ["a": ["type": "array", "prefixItems": []]]]),
             ("enum is not a list", ["type": "object", "properties": ["a": ["enum": "x"]]]),
             ("negative length", ["type": "object", "properties": ["a": ["type": "string", "minLength": -1]]]),
             ("bad pattern", ["type": "object", "properties": ["a": ["type": "string", "pattern": "("]]]),
@@ -139,6 +140,7 @@ private let serverInfoKey = "io.modelcontextprotocol/serverInfo"
         let badOutput: [(String, JSONObject)] = [
             ("unknown type", ["type": "objekt"]), ("dangling reference", ["$ref": "#/$defs/missing"]),
             ("unsupported dialect", ["$schema": "http://json-schema.org/draft-03/schema#"]), ("items is a string", ["type": "array", "items": "string"]),
+            ("empty prefixItems", ["type": "object", "properties": ["a": ["type": "array", "prefixItems": []]]]),
         ]
         for (label, schema) in badOutput {
             let server = Server(name: "schemas", version: "1")
@@ -153,6 +155,8 @@ private let serverInfoKey = "io.modelcontextprotocol/serverInfo"
             ["type": "object", "properties": ["location": ["type": "string", "description": "City name or zip code"]], "required": ["location"]],
             ["$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "properties": ["name": ["type": "string"], "age": ["type": "integer", "minimum": 0]], "required": ["name"]],
             ["$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": ["name": ["type": "string"]]],
+            ["type": "object", "properties": ["a": ["type": "array", "prefixItems": [["type": "string"]]]]],
+            ["$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": ["a": ["type": "array", "prefixItems": []]]],
             ["type": "object", "$defs": ["point": ["type": "object", "properties": ["x": ["type": "number"]]]], "properties": ["p": ["$ref": "#/$defs/point"]]],
         ]
         for (index, schema) in good.enumerated() {

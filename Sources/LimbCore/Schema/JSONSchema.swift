@@ -868,7 +868,7 @@ private struct Compiler {
             node.minContains = try count(object, "minContains", pointer)
             node.maxContains = try count(object, "maxContains", pointer)
             if let prefix = object["prefixItems"] {
-                node.prefixItems = try compileList(prefix, pointer: sub("prefixItems"), depth: depth)
+                node.prefixItems = try compileList(prefix, pointer: sub("prefixItems"), depth: depth, nonEmpty: true)
             }
         }
         if let unique = object["uniqueItems"] {
@@ -980,7 +980,7 @@ private struct Compiler {
         return node
     }
 
-    /// - Parameter nonEmpty: `allOf`, `anyOf` and `oneOf` must have at least one member.
+    /// - Parameter nonEmpty: Require at least one member for `prefixItems`, `allOf`, `anyOf` and `oneOf`.
     mutating func compileList(
         _ value: JSONValue, pointer: String, depth: Int, nonEmpty: Bool = false
     ) throws(JSONSchemaError) -> [Int] {

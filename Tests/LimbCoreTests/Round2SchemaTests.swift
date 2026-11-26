@@ -202,7 +202,8 @@ private let draft7 = "http://json-schema.org/draft-07/schema#"
         add("items", ["x", 1, nil], context: ["$schema": .string(draft7)])
         add("items", [[true], []])
         for keyword in ["properties", "patternProperties", "dependentSchemas"] { add(keyword, notAMap) }
-        add("prefixItems", notAList)
+        add("prefixItems", notAList + [[]])
+        add("prefixItems", [[]], context: ["$schema": "https://json-schema.org/draft/2020-12/schema"])
         for keyword in ["allOf", "anyOf", "oneOf"] { add(keyword, notAList + [[]]) }
         for keyword in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"] { add(keyword, notANumber) }
         for keyword in [
@@ -265,7 +266,7 @@ private let draft7 = "http://json-schema.org/draft-07/schema#"
     @Test func wellTypedValuesCompile() {
         let schemas: [JSONValue] = [
             ["type": ["string", "null"], "enum": [1, "a", nil], "const": [1], "uniqueItems": false, "minLength": number("2.0")],
-            ["items": false, "prefixItems": [], "contains": true, "minContains": 0, "maxContains": 3],
+            ["items": false, "prefixItems": [["type": "string"]], "contains": true, "minContains": 0, "maxContains": 3],
             ["dependentRequired": ["a": []], "dependentSchemas": ["a": true], "required": []],
             ["$schema": .string(draft7), "items": [true, ["type": "string"]], "additionalItems": false, "dependencies": ["a": ["b"], "c": true]],
             ["if": false, "then": true, "else": ["type": "string"], "propertyNames": ["maxLength": 3]],
