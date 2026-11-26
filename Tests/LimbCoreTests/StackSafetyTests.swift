@@ -150,13 +150,12 @@ private func nestedValue(_ shape: NestedShape, depth: Int, core: JSONValue = 1) 
     return value
 }
 
-/// `nil` when the schema compiles; the reason it does not otherwise.
-private func compileOutcome(_ schema: JSONValue, _ limits: JSONSchema.Limits = JSONSchema.Limits()) -> String? {
+private func compileError(_ schema: JSONValue, _ limits: JSONSchema.Limits = JSONSchema.Limits()) -> JSONSchemaError? {
     do {
         _ = try JSONSchema(schema, limits: limits)
         return nil
     } catch {
-        return error.reason
+        return error
     }
 }
 
@@ -319,7 +318,7 @@ private func warmUp() {
             ]
             return stride(from: 24 * kib, through: 336 * kib, by: 6 * kib).map { leave in
                 onExhaustedThread(leaving: leave) {
-                    (leave, compileOutcome(deepSchema, limits), compileOutcome(deepSchema), compileOutcome(smallSchema))
+                    (leave, compileError(deepSchema, limits)?.reason, compileError(deepSchema)?.reason, compileError(smallSchema)?.reason)
                 }
             }
         }
@@ -369,7 +368,7 @@ private func warmUp() {
         let asked = questions.map(\.schema)
         for leave in [24, 48, 96, 160, 336].map({ $0 * kib }) {
             let answers = onExhaustedThread(leaving: leave) {
-                asked.map { compileOutcome($0) }
+                asked.map { compileError($0)?.reason }
             }
             for (index, answer) in answers.enumerated() {
                 let label: Comment = "\(questions[index].name) with \(leave / kib) KiB left: \(answer ?? "compiles")"
@@ -382,35 +381,28 @@ private func warmUp() {
         }
     }
 
-    /// Beyond what even the large stack holds, with limits raised out of the way: refused with
-    /// its own message, without crashing. D6: in an optimized build the compiler works for
-    /// about twelve seconds before it gives up (pointers to subschemas are strings that grow
-    /// with the depth, so compiling is quadratic in it); an unoptimized build runs out of stack
-    /// at a few thousand levels and answers at once.
+    /// Refuses a schema that exhausts even a large stack before it reaches the raised limits.
     @Test func aSchemaTooDeepEvenForTheLargeStackIsRefused() {
         #if DEBUG
         let levels = 20_000
+        let timeLimit = Duration.seconds(5)
         #else
         let levels = 100_000
+        let timeLimit = Duration.seconds(3)
         #endif
-        let (reason, elapsed): (String?, Duration) = onThread(stackSize: 512 << 20) {
+        let (error, elapsed): (JSONSchemaError?, Duration) = onThread(stackSize: 512 << 20) {
             var limits = JSONSchema.Limits()
             limits.maxDepth = 10_000_000
             limits.maxSubschemas = 10_000_000
             var schema: JSONValue = ["type": "string"]
             for _ in 0..<levels { schema = ["not": schema] }
-            var reason: String?
-            let elapsed = ContinuousClock().measure { reason = compileOutcome(schema, limits) }
-            return (reason, elapsed)
+            var error: JSONSchemaError?
+            let elapsed = ContinuousClock().measure { error = compileError(schema, limits) }
+            return (error, elapsed)
         }
-        #expect(reason == "the schema is nested too deeply to compile")
-        #if DEBUG
-        #expect(elapsed < .seconds(5))
-        #else
-        withKnownIssue("D6: compiling is quadratic in the depth", isIntermittent: true) {
-            #expect(elapsed < .seconds(3), "\(elapsed)")
-        }
-        #endif
+        #expect(error?.reason == "the schema is nested too deeply to compile")
+        #expect(error?.pointer == "")
+        #expect(elapsed < timeLimit, "\(elapsed)")
     }
 
     /// A question put to the validator, and what it says with all the stack there is.

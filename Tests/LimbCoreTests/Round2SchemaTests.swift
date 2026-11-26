@@ -245,6 +245,17 @@ private let draft7 = "http://json-schema.org/draft-07/schema#"
         }
     }
 
+    @Test(arguments: ["\u{00E9}", "e\u{0301}"])
+    func nestedCompileErrorPreservesTheExactPointer(spelling: String) throws {
+        let name = "a/b~" + spelling
+        let schema: JSONValue = [
+            "properties": [name: ["allOf": [true, ["properties": ["": ["multipleOf": "invalid"]]]]]],
+        ]
+        let error = try #require(compileError(schema))
+        let expected = "/properties/a~1b~0\(spelling)/allOf/1/properties//multipleOf"
+        #expect(error.pointer.utf8.elementsEqual(expected.utf8), "\(error.pointer.debugDescription)")
+    }
+
     @Test func schemaDialectRequiresAResourceRoot() {
         let dialect: JSONValue = "https://json-schema.org/draft/2020-12/schema"
         for schema: JSONValue in [

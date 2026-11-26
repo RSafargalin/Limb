@@ -73,10 +73,9 @@ public struct SchemaViolation: Error, Sendable, Equatable, CustomStringConvertib
 public struct JSONSchema: Sendable {
     public struct Limits: Sendable {
         /// Nesting of subschemas, where following a `$ref` counts as a level too. Real tool
-        /// schemas nest a handful of levels. Raising it far is not supported: compiling takes
-        /// time that grows with the square of the depth, and the large stack compilation falls
-        /// back to holds about 2,800 levels in an unoptimized build and about 70,000 in an
-        /// optimized one, so with this raised the two builds can disagree about deep schemas.
+        /// schemas nest a handful of levels. Raising this far can exceed the stack available
+        /// even after compilation retries on a large stack. How many levels fit depends on
+        /// the build.
         public var maxDepth = 32
         public var maxSubschemas = 10_000
         /// Nested subschema evaluations, roughly two per level of instance nesting. Deeper
@@ -427,6 +426,77 @@ final class Node: @unchecked Sendable {
 
 // MARK: - Compiler
 
+/// Interns one segment at a time so indexing and compiling a subschema do not copy or hash
+/// the entire path to it. Parent indices also let very deep paths be released without recursion.
+private struct SchemaPointer: Hashable {
+    let storage: Storage
+    let index: Int
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.index == rhs.index && lhs.storage === rhs.storage
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(index)
+        hasher.combine(ObjectIdentifier(storage))
+    }
+
+    func appending(_ token: String) -> Self {
+        storage.intern(token, parent: index)
+    }
+
+    func error(_ reason: String) -> JSONSchemaError {
+        JSONSchemaError(reason: reason, pointer: storage.render(index))
+    }
+
+    final class Storage {
+        private struct Segment: Hashable {
+            let parent: Int?
+            let token: ExactString
+        }
+
+        private var segments = [Segment(parent: nil, token: ExactString(""))]
+        private var indices: [Segment: Int] = [:]
+
+        var root: SchemaPointer { SchemaPointer(storage: self, index: 0) }
+
+        func intern(_ token: String, parent: Int?) -> SchemaPointer {
+            let segment = Segment(parent: parent, token: ExactString(token))
+            if let index = indices[segment] { return SchemaPointer(storage: self, index: index) }
+            let index = segments.count
+            segments.append(segment)
+            indices[segment] = index
+            return SchemaPointer(storage: self, index: index)
+        }
+
+        /// Root labels are empty for the main schema and `registered:N` for other documents.
+        /// Each non-root segment is escaped as a JSON Pointer token.
+        func render(_ index: Int) -> String {
+            var suffix: [String] = []
+            var segment = segments[index]
+            while let parent = segment.parent {
+                suffix.append("/" + escape(segment.token.text))
+                segment = segments[parent]
+            }
+            return segment.token.text + suffix.reversed().joined()
+        }
+
+        private func escape(_ token: String) -> String {
+            guard token.utf8.contains(where: { $0 == 0x7E || $0 == 0x2F }) else { return token }
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(token.utf8.count)
+            for byte in token.utf8 {
+                switch byte {
+                case 0x7E: bytes.append(contentsOf: [0x7E, 0x30])
+                case 0x2F: bytes.append(contentsOf: [0x7E, 0x31])
+                default: bytes.append(byte)
+                }
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+    }
+}
+
 private struct Compiler {
     private enum Vocabulary: String {
         case core, applicator, unevaluated, validation, metadata = "meta-data", format = "format-annotation", content
@@ -450,7 +520,7 @@ private struct Compiler {
     }
 
     private struct Anchor {
-        var pointer: String
+        var pointer: SchemaPointer
         var dynamic: Bool
     }
 
@@ -463,9 +533,10 @@ private struct Compiler {
     var nodes: [Node] = []
     /// Pointer of an already compiled (or in-progress) subschema to its node, so recursive
     /// references terminate.
-    var byPointer: [ExactString: Int] = [:]
-    private var locations: [ExactString: Location] = [:]
-    private var resources: [ExactString: String] = [:]
+    private var byPointer: [SchemaPointer: Int] = [:]
+    private let pointers = SchemaPointer.Storage()
+    private var locations: [SchemaPointer: Location] = [:]
+    private var resources: [ExactString: SchemaPointer] = [:]
     private var registeredDialects: [ExactString: Dialect] = [:]
     private var anchors: [ExactString: [ExactString: Anchor]] = [:]
     private var neededResources: Set<ExactString> = []
@@ -485,14 +556,14 @@ private struct Compiler {
         do throws(JSONSchemaError) {
             guard !stack.isExhausted else { throw JSONSchemaError(reason: "out of stack", pointer: "") }
             try compiler.indexLocations()
-            let root = try compiler.compile(schema, pointer: "", depth: 0)
+            let root = try compiler.compile(schema, pointer: compiler.pointers.root, depth: 0)
             while let resource = compiler.neededResources.popFirst() {
-                guard let pointer = compiler.resources[resource], compiler.byPointer[ExactString(pointer)] == nil,
-                    let location = compiler.locations[ExactString(pointer)] else { continue }
+                guard let pointer = compiler.resources[resource], compiler.byPointer[pointer] == nil,
+                    let location = compiler.locations[pointer] else { continue }
                 _ = try compiler.compile(location.schema, pointer: pointer, depth: 0)
             }
             let dynamicAnchors = compiler.anchors.compactMapValues { named -> [ExactString: Int]? in
-                let compiled = named.compactMapValues { $0.dynamic ? compiler.byPointer[ExactString($0.pointer)] : nil }
+                let compiled = named.compactMapValues { $0.dynamic ? compiler.byPointer[$0.pointer] : nil }
                 return compiled.isEmpty ? nil : compiled
             }
             return (.success(Compiled(root: root, nodes: compiler.nodes, dynamicAnchors: dynamicAnchors)), stack.wasExhausted)
@@ -617,7 +688,7 @@ private struct Compiler {
     private mutating func indexLocations() throws(JSONSchemaError) {
         let initial = URL(fileURLWithPath: "/.__limb_schema__/document")
         let defaultDialect = Dialect(isDraft7: isDraft7)
-        var pending: [(schema: JSONValue, pointer: String, base: URL, dialect: Dialect, depth: Int)] = []
+        var pending: [(schema: JSONValue, pointer: SchemaPointer, base: URL, dialect: Dialect, depth: Int)] = []
         for (index, entry) in registeredSchemas.sorted(by: { $0.key < $1.key }).enumerated() {
             guard let base = URL(string: entry.key, encodingInvalidCharacters: false), base.scheme != nil, base.fragment == nil else {
                 throw JSONSchemaError(reason: "registered schema URI must be absolute and fragment-free", pointer: "")
@@ -629,22 +700,22 @@ private struct Compiler {
                     registeredDialects[ExactString(canonical.base.absoluteString)] = dialect
                 }
             }
-            pending.append((entry.value, "registered:\(index)", base, defaultDialect, 0))
+            pending.append((entry.value, pointers.intern("registered:\(index)", parent: nil), base, defaultDialect, 0))
         }
-        pending.append((document, "", initial, defaultDialect, 0))
+        pending.append((document, pointers.root, initial, defaultDialect, 0))
         while let (schema, pointer, inheritedBase, inheritedDialect, depth) = pending.popLast() {
             guard depth <= limits.maxDepth else {
-                throw JSONSchemaError(reason: "schema nesting deeper than \(limits.maxDepth)", pointer: pointer)
+                throw pointer.error("schema nesting deeper than \(limits.maxDepth)")
             }
             guard locations.count < limits.maxSubschemas else {
-                throw JSONSchemaError(reason: "more than \(limits.maxSubschemas) subschemas", pointer: pointer)
+                throw pointer.error("more than \(limits.maxSubschemas) subschemas")
             }
             let object = schema.objectValue
             var base = inheritedBase
             var dialect = inheritedDialect
             if let declaration = object?["$schema"] {
                 guard depth == 0 || object?.contains("$id") == true, let uri = declaration.stringValue, let selected = self.dialect(at: uri) else {
-                    throw JSONSchemaError(reason: "unsupported JSON Schema dialect \(declaration)", pointer: pointer + "/$schema")
+                    throw pointer.appending("$schema").error("unsupported JSON Schema dialect \(declaration)")
                 }
                 dialect = selected
             }
@@ -653,11 +724,11 @@ private struct Compiler {
             var oldAnchor: String?
             if let identifier {
                 guard let id = identifier.stringValue, let parsed = uriReference(id, against: inheritedBase) else {
-                    throw JSONSchemaError(reason: "\"$id\" must be a valid URI-reference", pointer: pointer + "/$id")
+                    throw pointer.appending("$id").error("\"$id\" must be a valid URI-reference")
                 }
                 if let fragment = parsed.fragment, !fragment.isEmpty {
                     guard draft7 else {
-                        throw JSONSchemaError(reason: "\"$id\" must not contain a nonempty fragment", pointer: pointer + "/$id")
+                        throw pointer.appending("$id").error("\"$id\" must not contain a nonempty fragment")
                     }
                     oldAnchor = fragment
                 }
@@ -665,19 +736,19 @@ private struct Compiler {
             }
             let resource = ExactString(base.absoluteString)
             if depth == 0 || (identifier != nil && oldAnchor == nil) {
-                if let existing = resources[resource], !existing.isBytewiseEqual(to: pointer) {
-                    throw JSONSchemaError(reason: "duplicate schema resource \(resource.text)", pointer: pointer + "/$id")
+                if let existing = resources[resource], existing != pointer {
+                    throw pointer.appending("$id").error("duplicate schema resource \(resource.text)")
                 }
                 resources[resource] = pointer
             }
-            if depth == 0, !pointer.isEmpty {
+            if depth == 0, pointer != pointers.root {
                 let retrieval = ExactString(inheritedBase.absoluteString)
-                if let existing = resources[retrieval], !existing.isBytewiseEqual(to: pointer) {
+                if let existing = resources[retrieval], existing != pointer {
                     throw JSONSchemaError(reason: "duplicate registered schema URI \(retrieval.text)", pointer: "")
                 }
                 resources[retrieval] = pointer
             }
-            locations[ExactString(pointer)] = Location(schema: schema, resource: resource, dialect: dialect)
+            locations[pointer] = Location(schema: schema, resource: resource, dialect: dialect)
             if let oldAnchor {
                 try addAnchor(oldAnchor, dynamic: false, resource: resource, pointer: pointer, keyword: "$id")
             }
@@ -686,42 +757,44 @@ private struct Compiler {
                 for (keyword, dynamic) in [("$anchor", false), ("$dynamicAnchor", true)] {
                     guard let value = object[keyword] else { continue }
                     guard let name = value.stringValue, isAnchorName(name) else {
-                        throw JSONSchemaError(reason: "invalid anchor name", pointer: pointer + "/" + keyword)
+                        throw pointer.appending(keyword).error("invalid anchor name")
                     }
                     try addAnchor(name, dynamic: dynamic, resource: resource, pointer: pointer, keyword: keyword)
                 }
             }
             for (keyword, value) in object.reversed() {
                 guard dialect.uses(keyword) else { continue }
-                let child = pointer + "/" + escape(keyword)
                 if Self.schemaKeywords.contains(keyword) {
                     if !draft7 && keyword == "additionalItems" || draft7 && keyword.hasPrefix("unevaluated") { continue }
+                    let child = pointer.appending(keyword)
                     if draft7, keyword == "items", let list = value.arrayValue {
-                        for i in list.indices.reversed() { pending.append((list[i], child + "/\(i)", base, dialect, depth + 1)) }
+                        for i in list.indices.reversed() { pending.append((list[i], child.appending(String(i)), base, dialect, depth + 1)) }
                     } else {
                         pending.append((value, child, base, dialect, depth + 1))
                     }
                 } else if Self.schemaMapKeywords.contains(keyword) || keyword == "dependencies" {
                     if draft7 && keyword == "dependentSchemas" { continue }
+                    let child = pointer.appending(keyword)
                     for (name, entry) in (value.objectValue ?? [:]).reversed() {
                         if keyword == "dependencies", entry.arrayValue != nil { continue }
-                        pending.append((entry, child + "/" + escape(name), base, dialect, depth + 1))
+                        pending.append((entry, child.appending(name), base, dialect, depth + 1))
                     }
                 } else if Self.schemaListKeywords.contains(keyword), keyword != "prefixItems" || !draft7,
                     let list = value.arrayValue
                 {
-                    for i in list.indices.reversed() { pending.append((list[i], child + "/\(i)", base, dialect, depth + 1)) }
+                    let child = pointer.appending(keyword)
+                    for i in list.indices.reversed() { pending.append((list[i], child.appending(String(i)), base, dialect, depth + 1)) }
                 }
             }
         }
     }
 
     private mutating func addAnchor(
-        _ name: String, dynamic: Bool, resource: ExactString, pointer: String, keyword: String
+        _ name: String, dynamic: Bool, resource: ExactString, pointer: SchemaPointer, keyword: String
     ) throws(JSONSchemaError) {
         let key = ExactString(name)
         guard anchors[resource]?[key] == nil else {
-            throw JSONSchemaError(reason: "duplicate schema anchor \(name)", pointer: pointer + "/" + keyword)
+            throw pointer.appending(keyword).error("duplicate schema anchor \(name)")
         }
         anchors[resource, default: [:]][key] = Anchor(pointer: pointer, dynamic: dynamic)
     }
@@ -744,48 +817,47 @@ private struct Compiler {
         return (resolved, fragment)
     }
 
-    mutating func compile(_ schema: JSONValue, pointer: String, depth: Int) throws(JSONSchemaError) -> Int {
-        let key = ExactString(pointer)
-        if let existing = byPointer[key] { return existing }
+    mutating func compile(_ schema: JSONValue, pointer: SchemaPointer, depth: Int) throws(JSONSchemaError) -> Int {
+        if let existing = byPointer[pointer] { return existing }
         guard depth <= limits.maxDepth else {
-            throw JSONSchemaError(reason: "schema nesting deeper than \(limits.maxDepth)", pointer: pointer)
+            throw pointer.error("schema nesting deeper than \(limits.maxDepth)")
         }
         guard !stack.isExhausted else {
             // Not the final word: `JSONSchema.init` sees the guard tripped and tries again with more stack.
-            throw JSONSchemaError(reason: "out of stack", pointer: pointer)
+            throw JSONSchemaError(reason: "out of stack", pointer: "")
         }
         guard nodes.count < limits.maxSubschemas else {
-            throw JSONSchemaError(reason: "more than \(limits.maxSubschemas) subschemas", pointer: pointer)
+            throw pointer.error("more than \(limits.maxSubschemas) subschemas")
         }
         let index = nodes.count
         nodes.append(Node())
-        byPointer[key] = index
+        byPointer[pointer] = index
 
         switch schema {
         case .bool(let value):
             nodes[index].always = value
-            nodes[index].resource = locations[key]?.resource
+            nodes[index].resource = locations[pointer]?.resource
             return index
         case .object(let object):
             nodes[index] = try compileObject(object, pointer: pointer, depth: depth)
             return index
         default:
-            throw JSONSchemaError(reason: "a schema must be an object or a boolean", pointer: pointer)
+            throw pointer.error("a schema must be an object or a boolean")
         }
     }
 
-    mutating func compileObject(_ schema: JSONObject, pointer: String, depth: Int) throws(JSONSchemaError) -> Node {
+    mutating func compileObject(_ schema: JSONObject, pointer: SchemaPointer, depth: Int) throws(JSONSchemaError) -> Node {
         let node = Node()
-        let location = locations[ExactString(pointer)]
+        let location = locations[pointer]
         let dialect = location?.dialect ?? Dialect(isDraft7: self.isDraft7)
         let isDraft7 = dialect.isDraft7
         let object = dialect.vocabularies == nil ? schema : JSONObject(schema.filter { dialect.uses($0.key) })
         node.resource = location?.resource
         for keyword in ["$recursiveRef", "$recursiveAnchor"] where !isDraft7 && object.contains(keyword) {
-            throw JSONSchemaError(reason: "unsupported keyword \"\(keyword)\"", pointer: pointer)
+            throw pointer.error("unsupported keyword \"\(keyword)\"")
         }
 
-        func sub(_ key: String) -> String { "\(pointer)/\(escape(key))" }
+        func sub(_ key: String) -> SchemaPointer { pointer.appending(key) }
         try validateAnnotations(object, at: pointer, isDraft7: isDraft7)
 
         // Definitions are checked whether or not anything refers to them: a malformed one is a
@@ -796,14 +868,14 @@ private struct Compiler {
 
         if let ref = object["$ref"] {
             guard let target = ref.stringValue else {
-                throw JSONSchemaError(reason: "\"$ref\" must be a string", pointer: sub("$ref"))
+                throw sub("$ref").error("\"$ref\" must be a string")
             }
             node.ref = try resolve(target, from: pointer, depth: depth).node
             if isDraft7 { return node }
         }
         if !isDraft7, let ref = object["$dynamicRef"] {
             guard let target = ref.stringValue else {
-                throw JSONSchemaError(reason: "\"$dynamicRef\" must be a string", pointer: sub("$dynamicRef"))
+                throw sub("$dynamicRef").error("\"$dynamicRef\" must be a string")
             }
             let resolved = try resolve(target, from: pointer, depth: depth)
             node.dynamicRef = (resolved.node, resolved.dynamicAnchor)
@@ -814,7 +886,7 @@ private struct Compiler {
             let names: [JSONValue]
             if case .array(let list) = type {
                 guard !list.isEmpty else {
-                    throw JSONSchemaError(reason: "\"type\" must not be an empty array", pointer: sub("type"))
+                    throw sub("type").error("\"type\" must not be an empty array")
                 }
                 names = list
             } else {
@@ -822,7 +894,7 @@ private struct Compiler {
             }
             for name in names {
                 guard let text = name.stringValue, let member = TypeSet.named(text) else {
-                    throw JSONSchemaError(reason: "unknown type \(name)", pointer: sub("type"))
+                    throw sub("type").error("unknown type \(name)")
                 }
                 set.insert(member)
             }
@@ -830,7 +902,7 @@ private struct Compiler {
         }
         if let values = object["enum"] {
             guard case .array(let list) = values else {
-                throw JSONSchemaError(reason: "\"enum\" must be an array", pointer: sub("enum"))
+                throw sub("enum").error("\"enum\" must be an array")
             }
             try validateNumericOperands(values, at: sub("enum"))
             node.enumeration = list
@@ -844,11 +916,10 @@ private struct Compiler {
         node.maximum = try number(object, "maximum", pointer)
         if let divisor = try number(object, "multipleOf", pointer) {
             guard divisor > JSONNumber(0) else {
-                throw JSONSchemaError(reason: "\"multipleOf\" must be greater than 0", pointer: sub("multipleOf"))
+                throw sub("multipleOf").error("\"multipleOf\" must be greater than 0")
             }
             guard let exact = divisor.decimal.integerSignificand else {
-                throw JSONSchemaError(
-                    reason: "\"multipleOf\" with more than 19 significant digits is not supported", pointer: sub("multipleOf"))
+                throw sub("multipleOf").error("\"multipleOf\" with more than 19 significant digits is not supported")
             }
             node.multipleOf = (divisor, exact.significand, exact.scale)
         }
@@ -873,7 +944,7 @@ private struct Compiler {
         }
         if let unique = object["uniqueItems"] {
             guard let flag = unique.boolValue else {
-                throw JSONSchemaError(reason: "\"uniqueItems\" must be a boolean", pointer: sub("uniqueItems"))
+                throw sub("uniqueItems").error("\"uniqueItems\" must be a boolean")
             }
             node.uniqueItems = flag
         }
@@ -882,9 +953,7 @@ private struct Compiler {
         var additionalItems: Int?
         if let additional = object["additionalItems"] {
             guard isDraft7 else {
-                throw JSONSchemaError(
-                    reason: "\"additionalItems\" is not a 2020-12 keyword: write \"items\" after \"prefixItems\"",
-                    pointer: sub("additionalItems"))
+                throw sub("additionalItems").error("\"additionalItems\" is not a 2020-12 keyword: write \"items\" after \"prefixItems\"")
             }
             additionalItems = try compile(additional, pointer: sub("additionalItems"), depth: depth + 1)
         }
@@ -892,8 +961,7 @@ private struct Compiler {
             if case .array = items {
                 // The draft-07 tuple form; 2020-12 spells it `prefixItems` and requires a schema here.
                 guard isDraft7 else {
-                    throw JSONSchemaError(
-                        reason: "\"items\" must be a schema; an array of schemas is \"prefixItems\" in 2020-12", pointer: sub("items"))
+                    throw sub("items").error("\"items\" must be a schema; an array of schemas is \"prefixItems\" in 2020-12")
                 }
                 node.prefixItems = try compileList(items, pointer: sub("items"), depth: depth)
                 node.items = additionalItems
@@ -914,12 +982,12 @@ private struct Compiler {
         }
         if let patterns = object["patternProperties"] {
             guard case .object(let map) = patterns else {
-                throw JSONSchemaError(reason: "\"patternProperties\" must be an object", pointer: sub("patternProperties"))
+                throw sub("patternProperties").error("\"patternProperties\" must be an object")
             }
             for (source, schema) in map {
                 let base = sub("patternProperties")
                 let pattern = try compilePattern(.string(source), pointer: base)
-                let child = try compile(schema, pointer: "\(base)/\(escape(source))", depth: depth + 1)
+                let child = try compile(schema, pointer: base.appending(source), depth: depth + 1)
                 node.patternProperties.append((pattern, child))
             }
         }
@@ -939,10 +1007,10 @@ private struct Compiler {
         node.maxProperties = try count(object, "maxProperties", pointer)
         if !isDraft7, let dependent = object["dependentRequired"] {
             guard case .object(let map) = dependent else {
-                throw JSONSchemaError(reason: "\"dependentRequired\" must be an object", pointer: sub("dependentRequired"))
+                throw sub("dependentRequired").error("\"dependentRequired\" must be an object")
             }
             for (name, needs) in map {
-                node.dependentRequired.append((name, try strings(needs, pointer: "\(sub("dependentRequired"))/\(escape(name))")))
+                node.dependentRequired.append((name, try strings(needs, pointer: sub("dependentRequired").appending(name))))
             }
         }
         if !isDraft7, let dependent = object["dependentSchemas"] {
@@ -951,10 +1019,10 @@ private struct Compiler {
         if let dependencies = object["dependencies"] {
             // Both meta-schemas describe this legacy shape. Only draft-07 applies it.
             guard case .object(let map) = dependencies else {
-                throw JSONSchemaError(reason: "\"dependencies\" must be an object", pointer: sub("dependencies"))
+                throw sub("dependencies").error("\"dependencies\" must be an object")
             }
             for (name, value) in map {
-                let location = "\(sub("dependencies"))/\(escape(name))"
+                let location = sub("dependencies").appending(name)
                 if case .array = value {
                     let required = try strings(value, pointer: location)
                     if isDraft7 { node.dependentRequired.append((name, required)) }
@@ -982,127 +1050,127 @@ private struct Compiler {
 
     /// - Parameter nonEmpty: Require at least one member for `prefixItems`, `allOf`, `anyOf` and `oneOf`.
     mutating func compileList(
-        _ value: JSONValue, pointer: String, depth: Int, nonEmpty: Bool = false
+        _ value: JSONValue, pointer: SchemaPointer, depth: Int, nonEmpty: Bool = false
     ) throws(JSONSchemaError) -> [Int] {
         guard case .array(let list) = value, !(nonEmpty && list.isEmpty) else {
-            throw JSONSchemaError(reason: nonEmpty ? "expected a non-empty array of schemas" : "expected an array of schemas", pointer: pointer)
+            throw pointer.error(nonEmpty ? "expected a non-empty array of schemas" : "expected an array of schemas")
         }
         var result: [Int] = []
         for (index, schema) in list.enumerated() {
-            result.append(try compile(schema, pointer: "\(pointer)/\(index)", depth: depth + 1))
+            result.append(try compile(schema, pointer: pointer.appending(String(index)), depth: depth + 1))
         }
         return result
     }
 
     mutating func compileMap(
-        _ value: JSONValue, pointer: String, depth: Int
+        _ value: JSONValue, pointer: SchemaPointer, depth: Int
     ) throws(JSONSchemaError) -> [(name: String, node: Int)] {
         guard case .object(let map) = value else {
-            throw JSONSchemaError(reason: "expected an object of schemas", pointer: pointer)
+            throw pointer.error("expected an object of schemas")
         }
         var result: [(name: String, node: Int)] = []
         for (name, schema) in map {
-            result.append((name, try compile(schema, pointer: "\(pointer)/\(escape(name))", depth: depth + 1)))
+            result.append((name, try compile(schema, pointer: pointer.appending(name), depth: depth + 1)))
         }
         return result
     }
 
-    func compilePattern(_ value: JSONValue, pointer: String) throws(JSONSchemaError) -> Pattern {
+    func compilePattern(_ value: JSONValue, pointer: SchemaPointer) throws(JSONSchemaError) -> Pattern {
         guard let source = value.stringValue else {
-            throw JSONSchemaError(reason: "a pattern must be a string", pointer: pointer)
+            throw pointer.error("a pattern must be a string")
         }
         do {
             return try Pattern(source, maxStates: limits.maxPatternStates)
         } catch {
-            throw JSONSchemaError(reason: "unsupported regular expression \"\(source)\": \(error.reason)", pointer: pointer)
+            throw pointer.error("unsupported regular expression \"\(source)\": \(error.reason)")
         }
     }
 
-    func number(_ object: JSONObject, _ key: String, _ pointer: String) throws(JSONSchemaError) -> JSONNumber? {
+    func number(_ object: JSONObject, _ key: String, _ pointer: SchemaPointer) throws(JSONSchemaError) -> JSONNumber? {
         guard let value = object[key] else { return nil }
         guard let number = value.numberValue else {
-            throw JSONSchemaError(reason: "\"\(key)\" must be a number", pointer: "\(pointer)/\(key)")
+            throw pointer.appending(key).error("\"\(key)\" must be a number")
         }
         guard number.isWithinExactDecimalRange else {
-            throw JSONSchemaError(reason: JSONSchema.exponentRangeError, pointer: "\(pointer)/\(key)")
+            throw pointer.appending(key).error(JSONSchema.exponentRangeError)
         }
         return number
     }
 
-    private func validateNumericOperands(_ value: JSONValue, at pointer: String) throws(JSONSchemaError) {
+    private func validateNumericOperands(_ value: JSONValue, at pointer: SchemaPointer) throws(JSONSchemaError) {
         var pending = [value]
         while let next = pending.popLast() {
             switch next {
             case .array(let values): pending.append(contentsOf: values)
             case .object(let object): pending.append(contentsOf: object.lazy.map(\.value))
             case .number(let number) where !number.isWithinExactDecimalRange:
-                throw JSONSchemaError(reason: JSONSchema.exponentRangeError, pointer: pointer)
+                throw pointer.error(JSONSchema.exponentRangeError)
             default: break
             }
         }
     }
 
-    func count(_ object: JSONObject, _ key: String, _ pointer: String) throws(JSONSchemaError) -> Int? {
+    func count(_ object: JSONObject, _ key: String, _ pointer: SchemaPointer) throws(JSONSchemaError) -> Int? {
         guard let value = object[key] else { return nil }
         guard let number = value.numberValue, number.isInteger, number >= JSONNumber(0) else {
-            throw JSONSchemaError(reason: "\"\(key)\" must be a non-negative integer", pointer: "\(pointer)/\(key)")
+            throw pointer.appending(key).error("\"\(key)\" must be a non-negative integer")
         }
         // A count beyond `Int` bounds nothing a value can reach, and means the same as `Int.max`.
         return number.intValue ?? .max
     }
 
-    func strings(_ value: JSONValue, pointer: String) throws(JSONSchemaError) -> [String] {
+    func strings(_ value: JSONValue, pointer: SchemaPointer) throws(JSONSchemaError) -> [String] {
         guard case .array(let list) = value else {
-            throw JSONSchemaError(reason: "expected an array of strings", pointer: pointer)
+            throw pointer.error("expected an array of strings")
         }
         var result: [String] = []
         var seen: Set<ExactString> = []
         for element in list {
             guard let text = element.stringValue else {
-                throw JSONSchemaError(reason: "expected an array of strings", pointer: pointer)
+                throw pointer.error("expected an array of strings")
             }
             guard seen.insert(ExactString(text)).inserted else {
-                throw JSONSchemaError(reason: "array members must be unique", pointer: pointer)
+                throw pointer.error("array members must be unique")
             }
             result.append(text)
         }
         return result
     }
 
-    private func validateAnnotations(_ object: JSONObject, at pointer: String, isDraft7: Bool) throws(JSONSchemaError) {
+    private func validateAnnotations(_ object: JSONObject, at pointer: SchemaPointer, isDraft7: Bool) throws(JSONSchemaError) {
         for key in ["title", "description", "$comment", "format", "contentEncoding", "contentMediaType"] {
             if let value = object[key], value.stringValue == nil {
-                throw JSONSchemaError(reason: "\"\(key)\" must be a string", pointer: "\(pointer)/\(key)")
+                throw pointer.appending(key).error("\"\(key)\" must be a string")
             }
         }
         let booleans = isDraft7 ? ["readOnly", "writeOnly"] : ["readOnly", "writeOnly", "deprecated"]
         for key in booleans {
             if let value = object[key], value.boolValue == nil {
-                throw JSONSchemaError(reason: "\"\(key)\" must be a boolean", pointer: "\(pointer)/\(key)")
+                throw pointer.appending(key).error("\"\(key)\" must be a boolean")
             }
         }
         if let examples = object["examples"], examples.arrayValue == nil {
-            throw JSONSchemaError(reason: "\"examples\" must be an array", pointer: "\(pointer)/examples")
+            throw pointer.appending("examples").error("\"examples\" must be an array")
         }
     }
 
     /// A reference can only land at an indexed schema position inside the document.
     mutating func resolve(
-        _ reference: String, from pointer: String, depth: Int
+        _ reference: String, from pointer: SchemaPointer, depth: Int
     ) throws(JSONSchemaError) -> (node: Int, dynamicAnchor: ExactString?) {
         func unresolved(_ why: String) -> JSONSchemaError {
-            JSONSchemaError(reason: "schema reference \"\(reference)\" \(why)", pointer: pointer)
+            pointer.error("schema reference \"\(reference)\" \(why)")
         }
-        guard let location = locations[ExactString(pointer)], let base = URL(string: location.resource.text),
+        guard let location = locations[pointer], let base = URL(string: location.resource.text),
             let referenceURI = uriReference(reference, against: base)
         else { throw unresolved("is not a well-formed URI-reference or JSON pointer fragment") }
         let requestedResource = ExactString(referenceURI.base.absoluteString)
-        guard let documentPointer = resources[requestedResource], let resource = locations[ExactString(documentPointer)]?.resource else {
+        guard let documentPointer = resources[requestedResource], let resource = locations[documentPointer]?.resource else {
             throw unresolved("points outside the schema; external references are not dereferenced")
         }
         neededResources.insert(resource)
         let fragment = referenceURI.fragment ?? ""
-        let pointer: String
+        let pointer: SchemaPointer
         var dynamicAnchor: ExactString?
         if fragment.isEmpty {
             pointer = documentPointer
@@ -1112,7 +1180,7 @@ private struct Compiler {
                 guard let token = unescape(String(decoding: raw, as: UTF8.self)) else {
                     throw unresolved("is not a well-formed JSON pointer fragment")
                 }
-                canonical += "/" + escape(token)
+                canonical = canonical.appending(token)
             }
             pointer = canonical
         } else {
@@ -1121,22 +1189,8 @@ private struct Compiler {
             dynamicAnchor = anchor.dynamic ? name : nil
             pointer = anchor.pointer
         }
-        guard let schema = locations[ExactString(pointer)]?.schema else { throw unresolved("does not point to a schema") }
+        guard let schema = locations[pointer]?.schema else { throw unresolved("does not point to a schema") }
         return (try compile(schema, pointer: pointer, depth: depth + 1), dynamicAnchor)
-    }
-
-    func escape(_ token: String) -> String {
-        guard token.utf8.contains(where: { $0 == 0x7E || $0 == 0x2F }) else { return token }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(token.utf8.count)
-        for byte in token.utf8 {
-            switch byte {
-            case 0x7E: bytes.append(contentsOf: [0x7E, 0x30])
-            case 0x2F: bytes.append(contentsOf: [0x7E, 0x31])
-            default: bytes.append(byte)
-            }
-        }
-        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Percent-decode the entire URI fragment before reading the JSON Pointer it represents.
