@@ -3,8 +3,8 @@
   <img alt="Limb" src="./assets/limb-logo-white-1200.png#gh-dark-mode-only" width="360">
 </h1>
 
-Limb — Swift-пакет для создания серверов [Model Context Protocol](https://modelcontextprotocol.io/).
-Сервер запускается локально, а MCP-клиент обменивается с ним сообщениями через стандартный ввод и вывод (stdio).
+Limb — Swift-пакет для создания серверов и клиентов [Model Context Protocol](https://modelcontextprotocol.io/).
+Поддерживаются обмен через стандартный ввод и вывод (stdio) и Streamable HTTP.
 Limb находится на стадии предварительной версии.
 
 ## Возможности
@@ -18,6 +18,7 @@ Limb находится на стадии предварительной вер�
 | Транспорт | Ревизии MCP |
 | --- | --- |
 | stdio | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
+| Streamable HTTP | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
 
 ## Требования
 
@@ -91,6 +92,52 @@ struct EchoServer {
 
 После подключения вызовите инструмент `echo` с аргументом `{"text":"Привет"}`.
 Сервер вернёт переданный текст.
+
+## Streamable HTTP
+
+HTTP-клиент и сервер доступны в продуктах `LimbHTTPClient` и `LimbHTTPServer` текущих исходников. Для использования добавьте нужный продукт в зависимости цели. HTTP-возможности могут отсутствовать в опубликованной версии из примера выше; при работе с этой копией исходников можно указать локальную зависимость `.package(path: "/absolute/path/to/Limb")`.
+
+Пример HTTP-сервера входит в репозиторий. Запустите его из каталога Limb:
+
+```sh
+swift run LimbHTTPServerExample
+```
+
+Сервер слушает `127.0.0.1`, выбирает свободный порт и выводит URL вида `http://127.0.0.1:<port>/mcp`. Для остановки закройте стандартный ввод, например нажатием Ctrl-D. Исходный код примера: [Examples/LimbHTTPServerExample/main.swift](Examples/LimbHTTPServerExample/main.swift).
+
+Для клиента добавьте `.product(name: "Limb", package: "Limb")` и `.product(name: "LimbHTTPClient", package: "Limb")` в зависимости исполняемой цели и передайте ей URL, выведенный сервером:
+
+```swift
+import Foundation
+import Limb
+import LimbHTTPClient
+
+@main
+struct EchoClient {
+    static func main() async throws {
+        guard CommandLine.arguments.count == 2,
+              let url = URL(string: CommandLine.arguments[1]) else {
+            print("Usage: EchoClient <server-url>")
+            return
+        }
+        let client = try await Client.connect(http: HTTPServerEndpoint(url))
+        do {
+            let result = try await client.callTool("echo", arguments: ["text": "Привет"])
+            print(result.value.content)
+        } catch {
+            await client.close()
+            throw error
+        }
+        await client.close()
+    }
+}
+```
+
+По умолчанию клиент использует `2026-07-28`. Для старого сервера задайте, например, `HTTPClientOptions(legacyVersion: .v2025_11_25)` в аргументе `options` метода `connect`. Автоматический переход к старому протоколу после отклонения discovery включается явно через `negotiateLegacy`.
+
+`HTTPServer` слушает только IPv4 loopback; настройка `allowedOrigins` управляет разрешёнными значениями заголовка Origin. Для legacy SSE серверные потоки и ограниченное по объёму и времени воспроизведение включаются отдельно через `HTTPServerConfiguration`; сохранение событий между перезапусками не предусмотрено. Клиент умеет возобновлять поддерживаемые legacy SSE-потоки при наличии идентификаторов событий; это не гарантия восстановления любого прерванного запроса.
+
+HTTP-клиент поддерживает фиксированный bearer-токен и настраиваемый OAuth coordinator. Встроенный OAuth требует от приложения настройки браузера, выбора доверенного сервера авторизации и политики субъекта; учётные данные координатора хранятся в памяти. Сервер предоставляет интерфейс проверки токенов и политики доступа, но само приложение отвечает за проверку токенов и настройку авторизации. Фиксированный bearer-токен клиента допускается только для HTTPS или HTTP на числовом loopback-адресе.
 
 ## Вклад в проект
 

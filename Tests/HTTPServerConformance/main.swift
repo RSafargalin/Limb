@@ -1,0 +1,85 @@
+import Foundation
+import LimbCore
+import LimbServer
+import LimbHTTPServer
+
+@main enum Main {
+    static func main() async throws {
+        guard CommandLine.arguments.count == 2 else { fatalError("LimbHTTPServerConformance <revision>") }
+        let version = ProtocolVersion(rawValue: CommandLine.arguments[1])
+        var config = ServerConfiguration(info: .init(name: "LimbHTTPServerConformance", version: "1"))
+        config.supportedVersions = [version]
+        config.budgets = .network
+        let server = Server(configuration: config)
+
+        try server.register(tool: ToolDefinition(
+            name: "echo",
+            description: "Return the supplied text.",
+            inputSchema: [
+                "type": "object", "properties": ["text": ["type": "string"]], "required": ["text"],
+            ]
+        )) { args, _ in
+            .text(try args.required("text"))
+        }
+
+        // The official server-stateless scenario calls these diagnostic tools by name.
+        try server.register(tool: ToolDefinition(
+            name: "test_missing_capability",
+            description: "Ask the client for a sampled response."
+        )) { _, context in
+            let result = try await context.sample(
+                "sample",
+                SamplingRequest(prompt: "Name a color.", maxTokens: 20)
+            )
+            return .text(result.text ?? "The sampled response contained no text.")
+        }
+
+        try server.register(tool: ToolDefinition(
+            name: "test_streaming_elicitation",
+            description: "Report progress when requested, then ask the client for a name."
+        )) { _, context in
+            context.progress(1, total: 2, message: "Requesting a name.")
+            let answer = try await context.elicit(
+                "name",
+                message: "What name should the fixture use?",
+                schema: [
+                    "type": "object", "properties": ["name": ["type": "string"]], "required": ["name"],
+                ]
+            )
+            guard answer.action == .accept, let name = answer.content?["name"]?.stringValue else {
+                return .text("No name was provided.")
+            }
+            context.progress(2, total: 2, message: "Received a name.")
+            return .text("Hello, \(name)!")
+        }
+
+        try server.register(tool: ToolDefinition(
+            name: "test_logging_tool",
+            description: "Attempt to emit a request-scoped log message."
+        )) { _, context in
+            context.log(.error, "Diagnostic log message", logger: "conformance-fixture")
+            return .text("Logging probe completed.")
+        }
+
+        try server.register(tool: ToolDefinition(
+            name: "test_trigger_tool_change",
+            description: "Register a new tool so listeners can observe a tool list change."
+        )) { [weak server] _, _ in
+            guard let server else { return .error("The fixture server is unavailable.") }
+            let name = "diagnostic_" + UUID().uuidString.lowercased()
+            try server.register(tool: ToolDefinition(name: name, description: "Return the diagnostic tool name.")) { _, _ in
+                .text(name)
+            }
+            return .text(name)
+        }
+
+        try registerConformanceFeatures(on: server)
+
+        // Legacy progress, logging and reverse requests travel on the POST SSE stream.
+        let listener = try HTTPServer(server: server, configuration: .init(enableLegacyPostSSE: true))
+        let port = try await listener.start()
+        FileHandle.standardOutput.write(Data("http://127.0.0.1:\(port)/mcp\n".utf8))
+        while readLine() != nil {}
+        await listener.stop()
+    }
+}

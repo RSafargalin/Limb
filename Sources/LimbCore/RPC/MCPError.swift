@@ -151,10 +151,14 @@ extension MCPError {
 
 extension MCPError: JSONEncodable {
     public func encode(to writer: inout JSONWriter) {
-        writer.beginObject()
-        writer.field("code", code)
+        Self.beginEncoding(code: code, to: &writer)
         writer.field("message", message)
         writer.field("data", data)
         writer.endObject()
+    }
+
+    static func beginEncoding(code: Int, to writer: inout JSONWriter) {
+        writer.beginObject()
+        writer.field("code", code)
     }
 }

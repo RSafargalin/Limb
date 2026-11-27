@@ -306,9 +306,9 @@ private func expectToolError(
         #expect(echo["inputSchema"] == .object(IMRunEcho.definition.inputSchema))
     }
 
-    @Test func aToolWithoutArgumentsAcceptsAbsentEmptyAndNullArguments() async throws {
+    @Test func aToolWithoutArgumentsAcceptsAbsentOrEmptyArguments() async throws {
         let client = TestClient(try makeServer())
-        for arguments: JSONValue? in [nil, [:], .null] {
+        for arguments: JSONValue? in [nil, [:]] {
             let response = try await client.independentMacroCall("im_run_ping", arguments)
             #expect(response.independentMacroFirstText == "pong", "\(String(describing: arguments))")
             #expect(response["result"]?["isError"] == false)
@@ -318,6 +318,20 @@ private func expectToolError(
         #expect(nothing["result"]?["content"] == [])
         #expect(nothing["result"]?["isError"] == false)
         #expect(nothing["result"]?["structuredContent"] == nil)
+    }
+
+    @Test func aToolWithoutArgumentsAcceptsExplicitNullOnlyInLegacyRevisions() async throws {
+        let server = try makeServer()
+        let modern = TestClient(server)
+        let rejected = try await modern.independentMacroCall("im_run_ping", .null)
+        #expect(rejected["error"]?["code"] == -32602)
+        #expect(rejected["result"] == nil)
+
+        let legacy = TestClient(server, modern: false)
+        try await legacy.initialize(version: .v2025_11_25)
+        let accepted = try await legacy.independentMacroCall("im_run_ping", .null)
+        #expect(accepted["error"] == nil)
+        #expect(accepted.independentMacroFirstText == "pong")
     }
 
     @Test func everyArgumentTypeArrivesIntact() async throws {

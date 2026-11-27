@@ -46,8 +46,10 @@ public struct ClientLogMessage: Sendable, Equatable {
     public let logger: String?
     public let data: JSONValue
     public let metadata: JSONObject?
+    // HTTP log observers share the reservation of one accepted frame.
+    private var retention: (any Sendable)?
 
-    init(_ params: JSONObject) throws(JSONDecodingError) {
+    init(_ params: JSONObject, retaining retention: (any Sendable)? = nil) throws(JSONDecodingError) {
         let level: String = try params.required("level")
         guard let known = LoggingLevel(rawValue: level) else {
             throw JSONDecodingError("unknown log level", path: ["level"])
@@ -56,28 +58,56 @@ public struct ClientLogMessage: Sendable, Equatable {
         logger = try params.wireOptional("logger")
         data = try params.required("data")
         metadata = try params.wireOptional("_meta")
+        self.retention = retention
+    }
+
+    mutating func retainFrame(_ reservation: any Sendable) {
+        retention = reservation
+    }
+
+    func withoutRetention() -> Self {
+        var message = self
+        message.retention = nil
+        return message
+    }
+
+    public static func == (lhs: ClientLogMessage, rhs: ClientLogMessage) -> Bool {
+        lhs.level == rhs.level && lhs.logger == rhs.logger && lhs.data == rhs.data && lhs.metadata == rhs.metadata
     }
 }
 
 struct ClientProgressDelivery: Sendable {
-    let continuation: AsyncStream<ClientProgress>.Continuation
+    private struct Entry: Sendable {
+        let value: ClientProgress
+        let retention: (any Sendable)?
+    }
+
+    private let continuation: AsyncStream<Entry>.Continuation
     private let task: Task<Void, Never>
 
     init?(_ callback: @escaping @Sendable (ClientProgress) -> Void, quota: ClientWorkQuota) {
         guard quota.reserve() else { return nil }
-        let (stream, continuation) = AsyncStream<ClientProgress>.makeStream(bufferingPolicy: .bufferingNewest(16))
+        let (stream, continuation) = AsyncStream<Entry>.makeStream(bufferingPolicy: .bufferingNewest(16))
         self.continuation = continuation
         task = Task.detached {
             defer { quota.release() }
-            for await progress in stream {
+            for await entry in stream {
                 guard !Task.isCancelled else { break }
                 await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                     DispatchQueue.global(qos: .utility).async {
-                        callback(progress)
+                        withExtendedLifetime(entry.retention) { callback(entry.value) }
                         done.resume()
                     }
                 }
             }
+        }
+    }
+
+    func yield(_ progress: ClientProgress, retaining retention: (any Sendable)?) -> Bool {
+        switch continuation.yield(Entry(value: progress, retention: retention)) {
+        case .enqueued, .dropped: true
+        case .terminated: false
+        @unknown default: false
         }
     }
 

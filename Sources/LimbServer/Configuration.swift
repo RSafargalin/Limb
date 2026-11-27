@@ -198,4 +198,11 @@ public struct ServerConfiguration: Sendable {
     var legacyVersions: [ProtocolVersion] {
         supportedVersions.filter { RevisionProfile.profile(for: $0)?.hasInitialize == true }
     }
+
+    package func legacyProfile(offered: ProtocolVersion?) -> RevisionProfile? {
+        let versions = legacyVersions
+        // Echo the offer when supported, otherwise select our newest legacy revision.
+        let selected = offered.flatMap { versions.contains($0) ? $0 : nil } ?? versions.max()
+        return selected.flatMap { RevisionProfile.profile(for: $0) }
+    }
 }

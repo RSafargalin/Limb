@@ -11,15 +11,19 @@ package enum ClientMessage: Sendable {
     package static func decode(
         _ bytes: Span<UInt8>, options: JSONParseOptions = .default
     ) throws(ClientMessageError) -> Self {
+        try classify(parseFrame(bytes, options: options))
+    }
+
+    package static func parseFrame(
+        _ bytes: Span<UInt8>, options: JSONParseOptions = .default
+    ) throws(ClientMessageError) -> JSONValue {
         var options = options
         options.rejectDuplicateKeys = true
-        let value: JSONValue
         do {
-            value = try JSON.parseStrict(bytes, options: options)
+            return try JSON.parseStrict(bytes, options: options)
         } catch {
             throw .invalidJSON(error)
         }
-        return try classify(value)
     }
 
     /// Classify one element from a strictly parsed frame, including elements of a legacy batch.

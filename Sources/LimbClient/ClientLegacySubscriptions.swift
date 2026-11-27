@@ -42,6 +42,11 @@ struct ClientLegacySubscriptions {
         let delivery: ClientDelivery
     }
 
+    struct PrefixEntry {
+        let key: ExactString?
+        let entry: ClientSubscription.Entry
+    }
+
     struct Opening {
         let stream: ClientSubscription.Stream
         let continuation: CheckedContinuation<Opened, any Error>
@@ -49,6 +54,7 @@ struct ClientLegacySubscriptions {
         let timer: Task<Void, Never>
         var delivery: ClientDelivery = .notSent
         var errors: [ExactString: any Error] = [:]
+        var prefix: [PrefixEntry] = []
     }
 
     struct Lease {
@@ -58,6 +64,9 @@ struct ClientLegacySubscriptions {
         let retirement: Task<Void, Never>
         let filter: ClientSubscriptionFilter
         var opening: Opening?
+        let bufferSize: Int
+        var background: Task<Void, Never>?
+        var backgroundReady: Bool
         var awaiting: Set<ExactString>
         var confirmed: Set<ExactString> = []
     }
@@ -65,6 +74,7 @@ struct ClientLegacySubscriptions {
     struct Release {
         var keys: Set<ExactString>
         let retired: AsyncStream<Void>.Continuation
+        var closingBackground: Bool
     }
 
     var lastLeaseID: UInt64 = 0
@@ -119,6 +129,24 @@ struct ClientLegacySubscriptions {
         return keys
     }
 
+    // The recovery actor keeps the original URI set of a partially confirmed lease,
+    // with the same admission limits and canonical storage as the physical registry.
+    mutating func retainFilterURIs(_ uris: [String], owner: UInt64) throws(ClientError) -> [String] {
+        let keys = try admittedKeys(uris)
+        addOwner(owner, keys: keys)
+        return keys.map { key in
+            resources.index(forKey: key).map { resources.keys[$0].text } ?? key.text
+        }
+    }
+
+    mutating func releaseFilterURIs(_ uris: [String], owner: UInt64) {
+        for uri in uris {
+            let key = ExactString(uri)
+            resources[key]?.owners.remove(owner)
+            discardIfUnowned(key)
+        }
+    }
+
     mutating func discardIfUnowned(_ key: ExactString) {
         guard let resource = resources[key], case .unregistered = resource.registration, resource.owners.isEmpty else { return }
         resources.removeValue(forKey: key)
@@ -139,7 +167,8 @@ struct ClientLegacySubscriptions {
         guard canSubscribe else { return nil }
         for key in order {
             if retiring[key] == nil, let resource = resources[key],
-               case .unregistered = resource.registration, !resource.owners.isEmpty {
+               case .unregistered = resource.registration,
+               resource.owners.contains(where: { leases[$0]?.backgroundReady == true }) {
                 return (key, .subscribe)
             }
         }

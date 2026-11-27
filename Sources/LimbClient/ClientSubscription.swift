@@ -64,9 +64,9 @@ public struct ClientSubscriptionFilter: Sendable, Equatable {
 }
 
 public enum ClientSubscriptionEvent: Sendable, Equatable {
-    /// The stdio connection ended unexpectedly. Events may be missed before reconnection.
+    /// The connection ended unexpectedly. Events may be missed before reconnection.
     case interrupted
-    /// The subscription is active on a new process with this accepted filter.
+    /// The subscription is active on a new session with this accepted filter.
     case resubscribed(confirmedFilter: ClientSubscriptionFilter)
     case toolsListChanged
     case promptsListChanged
@@ -92,7 +92,13 @@ public enum ClientSubscriptionError: Error, Sendable, Equatable {
 /// stop an early exit from iteration. Cancelling a waiting task also ends the subscription.
 public final class ClientSubscription: AsyncSequence, Sendable {
     public typealias Element = ClientSubscriptionEvent
-    typealias Stream = AsyncThrowingStream<Element, any Error>
+    struct Entry: Sendable {
+        let event: Element
+        var frame: (any Sendable)?
+        var record: (any Sendable)?
+    }
+
+    typealias Stream = AsyncThrowingStream<Entry, any Error>
 
     /// The initial accepted filter. Later confirmations are delivered as stream events.
     public let confirmedFilter: ClientSubscriptionFilter
@@ -134,12 +140,16 @@ public final class ClientSubscription: AsyncSequence, Sendable {
         }
 
         public mutating func next(isolation actor: isolated (any Actor)?) async throws -> Element? {
+            try await nextEntry(isolation: actor)?.event
+        }
+
+        mutating func nextEntry(isolation actor: isolated (any Actor)?) async throws -> Entry? {
             guard var base else { throw ClientSubscriptionError.alreadyIterating }
             if Task.isCancelled {
                 await owner.cancel()
                 throw CancellationError()
             }
-            let event: Element?
+            let event: Entry?
             do {
                 event = try await base.next(isolation: actor)
             } catch {

@@ -115,13 +115,26 @@ public enum Frame {
     /// An error response. `id` is `null` when the request's id could not be read.
     public static func error(id: RequestID?, _ error: MCPError) -> [UInt8] {
         var writer = JSONWriter(capacity: 128)
+        beginError(id: id, to: &writer)
+        writer.write(error)
+        writer.endObject()
+        return writer.bytes
+    }
+
+    /// Checks the code in a frame produced by `error(id:_:)` without decoding the response.
+    package static func hasErrorCode(_ code: Int, in frame: [UInt8], id: RequestID) -> Bool {
+        var prefix = JSONWriter(capacity: 64)
+        beginError(id: id, to: &prefix)
+        MCPError.beginEncoding(code: code, to: &prefix)
+        return frame.starts(with: prefix.bytes) && frame.dropFirst(prefix.bytes.count).first == 44
+    }
+
+    private static func beginError(id: RequestID?, to writer: inout JSONWriter) {
         writer.beginObject()
         writer.field("jsonrpc", "2.0")
         writer.key("id")
         if let id { writer.write(id) } else { writer.writeNull() }
-        writer.field("error", error)
-        writer.endObject()
-        return writer.bytes
+        writer.key("error")
     }
 
     public static func notification(method: String, _ params: ((inout JSONWriter) -> Void)? = nil) -> [UInt8] {

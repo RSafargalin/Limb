@@ -88,7 +88,7 @@ extension Client {
         let quotas = options.recovery.map { _ in ClientExecutionQuotas(limit: options.maxPending) }
         let session = try await connectStdioSession(configuration, options: options, executionQuotas: quotas, waitForCleanupOnFailure: false)
         guard let recovery = options.recovery else { return session }
-        return try await withStdioRecovery(session, limit: options.maxPending, backoff: recovery.backoff) { floor in
+        return try await withSessionRecovery(session, limit: options.maxPending, backoff: recovery.backoff) { floor in
             try await connectStdioSession(
                 configuration, options: options, executionQuotas: quotas, waitForCleanupOnFailure: true, requestIDFloor: floor)
         }

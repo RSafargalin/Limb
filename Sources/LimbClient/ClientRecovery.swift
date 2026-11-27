@@ -1,7 +1,7 @@
 import LimbCore
 import Synchronization
 
-/// A logical stdio client. Each physical client owns all of the exchanges of one process.
+/// A logical client with replaceable physical sessions.
 actor ClientRecovery {
     struct Peer: Sendable {
         let info: Implementation?
@@ -22,12 +22,14 @@ actor ClientRecovery {
         var wire: ClientSubscription?
         var forwarding: Task<Void, Never>?
         var reopening: Task<Void, Never>?
+        var cancelling = false
     }
 
     private let connect: @Sendable (Int) async throws -> Client
     private let backoff: Duration
     private let limit: Int
     private let revision: ProtocolVersion
+    private let restoresSubscriptions: Bool
     private nonisolated let peerSnapshot: Mutex<Peer>
     nonisolated var peer: Peer { peerSnapshot.withLock { $0 } }
     private var ready: Client?
@@ -39,16 +41,22 @@ actor ClientRecovery {
     private var leases: [UInt64: Lease] = [:]
     private var retiring: [UInt64: Task<Void, Never>] = [:]
     private var disconnectedWork: [ClientWorkPool] = []
+    private var legacyFilters: ClientLegacySubscriptions?
     private var opening = 0
     private var openingWaiter: CheckedContinuation<Void, Never>?
     private var lastLeaseID: UInt64 = 0
 
-    init(session: Client, limit: Int, backoff: Duration, reconnect: @escaping @Sendable (Int) async throws -> Client) {
+    init(
+        session: Client, limit: Int, backoff: Duration, restoresSubscriptions: Bool,
+        reconnect: @escaping @Sendable (Int) async throws -> Client
+    ) {
         ready = session
         peerSnapshot = Mutex(Peer(session))
         revision = session.protocolVersion
         self.limit = limit
         self.backoff = backoff
+        self.restoresSubscriptions = restoresSubscriptions
+        legacyFilters = session.usesLegacyHTTPSubscriptions ? ClientLegacySubscriptions() : nil
         connect = reconnect
     }
 
@@ -77,15 +85,22 @@ actor ClientRecovery {
         guard leases.count + retiring.count + opening < limit, lastLeaseID < UInt64.max else { throw ClientError.overloaded }
         lastLeaseID += 1
         let id = lastLeaseID
+        var requested = filter
+        if let uris = try legacyFilters?.retainFilterURIs(filter.resourceSubscriptions, owner: id) {
+            requested.resourceSubscriptions = uris
+        }
         opening += 1
         defer {
+            if leases[id] == nil {
+                legacyFilters?.releaseFilterURIs(requested.resourceSubscriptions, owner: id)
+            }
             opening -= 1
             if opening == 0 {
                 openingWaiter?.resume()
                 openingWaiter = nil
             }
         }
-        let wire = try await client.subscribe(filter: filter, timeout: timeout, bufferSize: bufferSize)
+        let wire = try await client.subscribe(filter: requested, timeout: timeout, bufferSize: bufferSize)
         guard shutdown == nil, !Task.isCancelled, ready === client || departing === client || replacement === client else {
             await wire.cancel()
             if Task.isCancelled { throw ClientError.cancelled(.unknown) }
@@ -97,7 +112,7 @@ actor ClientRecovery {
         }
         let (release, retired) = AsyncStream<Void>.makeStream()
         let retirement = Task { for await _ in release {} }
-        leases[id] = Lease(requested: filter, timeout: timeout, bufferSize: bufferSize, events: events, retired: retired)
+        leases[id] = Lease(requested: requested, timeout: timeout, bufferSize: bufferSize, events: events, retired: retired)
         bind(id, to: wire, on: client)
         return ClientSubscription(confirmedFilter: wire.confirmedFilter, stream: stream, retirement: retirement) { [self, owner] in
             await cancel(id)
@@ -110,8 +125,9 @@ actor ClientRecovery {
         leases[id]?.wire = wire
         leases[id]?.forwarding = Task { [weak self] in
             do {
-                for try await event in wire {
-                    guard await self?.forward(event, id: id, wire: wire) == true else { return }
+                var iterator = wire.makeAsyncIterator()
+                while let entry = try await iterator.nextEntry(isolation: nil) {
+                    guard await self?.forward(entry, id: id, wire: wire) == true else { return }
                 }
                 await self?.bindingEnded(id, wire: wire, client: client, error: nil)
             } catch {
@@ -120,14 +136,14 @@ actor ClientRecovery {
         }
     }
 
-    private func forward(_ event: ClientSubscriptionEvent, id: UInt64, wire: ClientSubscription) -> Bool {
+    private func forward(_ entry: ClientSubscription.Entry, id: UInt64, wire: ClientSubscription) -> Bool {
         guard leases[id]?.wire === wire else { return false }
-        return emit(event, id: id)
+        return emit(entry, id: id)
     }
 
-    private func emit(_ event: ClientSubscriptionEvent, id: UInt64) -> Bool {
+    private func emit(_ entry: ClientSubscription.Entry, id: UInt64) -> Bool {
         guard let events = leases[id]?.events else { return false }
-        switch events.yield(event) {
+        switch events.yield(entry) {
         case .enqueued: return true
         case .dropped: finish(id, error: ClientSubscriptionError.bufferOverflow)
         case .terminated: finish(id, error: nil)
@@ -137,13 +153,17 @@ actor ClientRecovery {
     }
 
     private func bindingEnded(_ id: UInt64, wire: ClientSubscription, client: Client, error: (any Error)?) {
-        guard leases[id]?.wire === wire else { return }
+        guard let lease = leases[id], lease.wire === wire else { return }
+        if lease.cancelling {
+            finish(id, error: error)
+            return
+        }
         if case .connectionLost = error as? ClientError, ready === client || departing === client {
             lost(client)
             if departing === client {
                 leases[id]?.wire = nil
                 leases[id]?.forwarding = nil
-                _ = emit(.interrupted, id: id)
+                _ = emit(.init(event: .interrupted), id: id)
                 return
             }
         }
@@ -193,10 +213,17 @@ actor ClientRecovery {
                 await client.close()
                 throw ClientSubscriptionError.incompatibleRevision(expected: revision, actual: client.protocolVersion)
             }
-            replacement = client
+            if restoresSubscriptions { replacement = client }
             peerSnapshot.withLock { $0 = Peer(client) }
             ready = client
             observe(client)
+            // A unary session is fully ready after its initialized POST.
+            // A new loss belongs to that session even if its first request fails quickly.
+            guard restoresSubscriptions else {
+                departing = nil
+                recovery = nil
+                return
+            }
             // A slow confirmation must not delay traffic on the negotiated session or
             // stop another subscription from resuming as soon as its own filter is accepted.
             var jobs: [Task<Void, Never>] = []
@@ -249,10 +276,17 @@ actor ClientRecovery {
         }
         leases[id]?.reopening = nil
         leases[id]?.wire = wire
-        if emit(.resubscribed(confirmedFilter: wire.confirmedFilter), id: id) { bind(id, to: wire, on: client) }
+        if emit(.init(event: .resubscribed(confirmedFilter: wire.confirmedFilter)), id: id) { bind(id, to: wire, on: client) }
     }
 
     private func cancel(_ id: UInt64) async {
+        if legacyFilters != nil, let lease = leases[id], let wire = lease.wire, let forwarding = lease.forwarding {
+            // The physical close stops admission and leaves its accepted bounded prefix
+            // available to the existing forwarder. Keep the binding until it drains.
+            leases[id]?.cancelling = true
+            await wire.cancel()
+            await forwarding.value
+        }
         finish(id, error: nil)
         await retiring[id]?.value
     }
@@ -266,12 +300,15 @@ actor ClientRecovery {
             await lease.wire?.cancel()
             await lease.forwarding?.value
             await lease.reopening?.value
-            await self?.release(id)
+            await self?.release(id, filter: lease.requested)
             lease.retired.finish()
         }
     }
 
-    private func release(_ id: UInt64) { retiring.removeValue(forKey: id) }
+    private func release(_ id: UInt64, filter: ClientSubscriptionFilter) {
+        legacyFilters?.releaseFilterURIs(filter.resourceSubscriptions, owner: id)
+        retiring.removeValue(forKey: id)
+    }
 
     func close() async {
         if let shutdown { await shutdown.value; return }

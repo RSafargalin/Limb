@@ -1,6 +1,6 @@
 public import LimbCore
 
-/// A decoded MCP result, with the complete result object as sent by the peer.
+/// A decoded MCP result with its wire fields. Streamable HTTP tool lists omit unavailable tools.
 public struct ClientResult<Value: Sendable>: Sendable {
     public let value: Value
     public let raw: JSONObject
@@ -288,12 +288,16 @@ extension Client {
             metadata[MetaKey.clientCapabilities] = .object(handlers.capabilities)
             original["_meta"] = .object(metadata)
         }
+        let toolFilter = method == "tools/list" ? httpToolFilter : nil
+        let httpRetry = method == "tools/call" && httpToolFilter != nil ? ClientHTTPRetry() : nil
         var outgoing = original
         var round = 1
         while true {
             let exchange: ClientExchangeResult
             do {
-                exchange = try await self.exchange(method, params: outgoing, options: operation.options, progress: progress)
+                exchange = try await self.exchange(
+                    method, params: outgoing, options: operation.options, progress: progress, httpRetry: httpRetry)
+
             } catch let error as MCPError {
                 discardProgress = false
                 throw error
@@ -303,7 +307,10 @@ extension Client {
             let current = round
             let result: ClientOperationRound<Value> = try await operation.run(delivery: .unknown) { [profile] in
                 do {
-                    let body = try JSONObject(json: exchange.value)
+                    var body = try JSONObject(json: exchange.value)
+                    if let toolFilter, let tools = body["tools"]?.arrayValue {
+                        body["tools"] = .array(toolFilter(tools))
+                    }
                     _ = try body.wireOptional("_meta", as: JSONObject.self)
                     if profile.resultTypeRequired {
                         let resultType: String = try body.required("resultType")
@@ -365,6 +372,10 @@ extension Client {
         case .connectionLost: return ClientError.connectionLost(.unknown)
         case .protocolViolation: return ClientError.protocolViolation(.unknown)
         case .httpRejected(let status, _): return ClientError.httpRejected(status: status, delivery: .unknown)
+        case .httpAuthorizationRejected(let status, let challenges, _):
+            return ClientError.httpAuthorizationRejected(status: status, challenges: challenges, delivery: .unknown)
+        case .httpPreparationFailed(let reason, _):
+            return ClientError.httpPreparationFailed(reason: reason, delivery: .unknown)
         case .closedDuringRequest: return ClientError.closedDuringRequest(.unknown)
         case .closed: return await continuationClosedError()
         case .workOverloaded: return ClientError.workOverloaded(.unknown)

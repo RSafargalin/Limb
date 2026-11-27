@@ -41,63 +41,128 @@ package final class ClientLegacyInput: Sendable {
         }
     }
 
-    /// Prepare wire values and run the host callback outside the reader and client actors.
+    package struct PreparedAnswer: Sendable {
+        fileprivate let context: ClientInputContext
+        fileprivate let job: ClientInputRound.Job
+        fileprivate let permit: ClientWorkPermit
+    }
+
+    /// HTTP waits for this stage so deterministic refusals precede adjacent SSE frames.
+    /// Parameter validation holds the same permit as the application callback.
+    package func prepareAnswer(
+        id: RequestID, method: String, params: JSONObject, url: ElicitRequest?, until deadline: ContinuousClock.Instant,
+        retaining frameReservation: any Sendable
+    ) async -> Result<PreparedAnswer, MCPError>? {
+        let context = inputContext(id: id, method: method, deadline: deadline)
+        do {
+            let permit = try work.reserve()
+            let job = try await permit.run(until: deadline, delivery: .unknown) { [handlers, capabilities, profile] in
+                defer { withExtendedLifetime(frameReservation) {} }
+                return try Self.inputJob(
+                    context, params: params, url: url, handlers: handlers, capabilities: capabilities, profile: profile)
+            }
+            return .success(PreparedAnswer(context: context, job: job, permit: permit))
+        } catch {
+            return responseError(error, method: method).map { .failure($0) }
+        }
+    }
+
+    package func answer(
+        _ prepared: PreparedAnswer, retaining frameReservation: any Sendable
+    ) async -> Result<JSONValue, MCPError>? {
+        do {
+            let answer = try await prepared.permit.runHandler(until: prepared.context.deadline) {
+                [job = prepared.job, context = prepared.context] in
+                defer { withExtendedLifetime(frameReservation) {} }
+                return try await Self.respond(job, context: context)
+            }
+            return .success(answer)
+        } catch {
+            return responseError(error, method: prepared.context.method).map { .failure($0) }
+        }
+    }
+
+    /// Stdio validates and runs the application callback in the same worker.
     package func answer(
         id: RequestID, method: String, params: JSONObject, url: ElicitRequest?, until deadline: ContinuousClock.Instant
     ) async -> Result<JSONValue, MCPError>? {
-        let context = ClientInputContext(
-            protocolVersion: profile.version, serverIdentity: serverIdentity, serverInfo: serverInfo,
-            method: method, legacyRequestID: id,
-            requestKey: id.description, round: 1, deadline: deadline)
+        let context = inputContext(id: id, method: method, deadline: deadline)
         do {
             guard ContinuousClock.now < deadline else { throw ClientError.timedOut(.unknown) }
             let permit = try work.reserve()
             let answer = try await permit.runHandler(until: deadline) { [handlers, capabilities, profile] in
-                let job: ClientInputRound.Job
-                if let url, let handler = handlers.elicitURL {
-                    job = ClientInputRound.urlJob(url, key: context.requestKey, handler: handler)
-                } else {
-                    job = try ClientInputRound.job(
-                        method: method, params: params, key: context.requestKey, handlers: handlers,
-                        capabilities: capabilities, round: context.round, profile: profile)
-                }
-                try Task.checkCancellation()
-                guard ContinuousClock.now < deadline else { throw ClientError.timedOut(.unknown) }
-                do {
-                    return try await job.respond(context)
-                } catch let error as MCPError {
-                    throw error
-                } catch {
-                    // Application errors can contain private details.
-                    throw MCPError.internalError()
-                }
+                let job = try Self.inputJob(
+                    context, params: params, url: url, handlers: handlers, capabilities: capabilities, profile: profile)
+                return try await Self.respond(job, context: context)
             }
             return .success(answer)
-        } catch let error as JSONDecodingError {
-            return .failure(.invalidParams(error))
-        } catch let error as ClientInputError {
+        } catch {
+            return responseError(error, method: method).map { .failure($0) }
+        }
+    }
+
+    private func inputContext(
+        id: RequestID, method: String, deadline: ContinuousClock.Instant
+    ) -> ClientInputContext {
+        ClientInputContext(
+            protocolVersion: profile.version, serverIdentity: serverIdentity, serverInfo: serverInfo,
+            method: method, legacyRequestID: id, requestKey: id.description, round: 1, deadline: deadline)
+    }
+
+    private static func inputJob(
+        _ context: ClientInputContext, params: JSONObject, url: ElicitRequest?, handlers: ClientInputHandlers,
+        capabilities: ClientCapabilities, profile: RevisionProfile
+    ) throws -> ClientInputRound.Job {
+        if let url, let handler = handlers.elicitURL {
+            return ClientInputRound.urlJob(url, key: context.requestKey, handler: handler)
+        }
+        return try ClientInputRound.job(
+            method: context.method, params: params, key: context.requestKey, handlers: handlers,
+            capabilities: capabilities, round: context.round, profile: profile)
+    }
+
+    private static func respond(
+        _ job: ClientInputRound.Job, context: ClientInputContext
+    ) async throws -> JSONValue {
+        try Task.checkCancellation()
+        guard ContinuousClock.now < context.deadline else { throw ClientError.timedOut(.unknown) }
+        do {
+            return try await job.respond(context)
+        } catch let error as MCPError {
+            throw error
+        } catch {
+            // Application errors can contain private details.
+            throw MCPError.internalError()
+        }
+    }
+
+    private func responseError(_ error: any Error, method: String) -> MCPError? {
+        switch error {
+        case let error as JSONDecodingError:
+            return .invalidParams(error)
+        case let error as ClientInputError:
             switch error {
             case .unavailableHandler where method == "elicitation/create" && profile.elicitationCompletion:
-                return .failure(.invalidParams("elicitation mode was not negotiated"))
-            case .unsupportedMethod, .unavailableHandler: return .failure(.methodNotFound(method))
-            default: return .failure(.internalError())
+                return .invalidParams("elicitation mode was not negotiated")
+            case .unsupportedMethod, .unavailableHandler: return .methodNotFound(method)
+            default: return .internalError()
             }
-        } catch let error as MCPError {
-            return .failure(error)
-        } catch let error as ClientError {
+        case let error as MCPError:
+            return error
+        case let error as ClientError:
             switch error {
             case .cancelled, .closed, .closedDuringRequest, .connectionLost: return nil
             case .timedOut:
                 let duration = timeout.components
                 let seconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
-                return .failure(.requestTimedOut(method: method, seconds: seconds))
-            case .workOverloaded: return .failure(.overloaded("client input quota is occupied"))
-            default: return .failure(.internalError())
+                return .requestTimedOut(method: method, seconds: seconds)
+            case .workOverloaded: return .overloaded("client input quota is occupied")
+            default: return .internalError()
             }
-        } catch is CancellationError {
+        case is CancellationError:
             return nil
-        } catch {
-            return .failure(.internalError())
+        default:
+            return .internalError()
         }
     }
 
@@ -124,7 +189,7 @@ package final class ClientLegacyInput: Sendable {
         return urls.require(entries.compactMap { $0["elicitationId"]?.stringValue })
     }
 
-    func completeURL(_ id: String) {
+    package func completeURL(_ id: String) {
         if acceptsCompletions { urls.complete(id) }
     }
 

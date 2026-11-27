@@ -128,26 +128,54 @@ public struct JSONSchema: Sendable {
     public init(
         _ schema: JSONValue, registeredSchemas: [String: JSONValue], limits: Limits = Limits()
     ) throws(JSONSchemaError) {
+        let compiled = try Self.compile(schema, registeredSchemas: registeredSchemas, limits: limits, annotation: nil)
+        self.init(compiled, limits: limits)
+    }
+
+    package struct AnnotationSite: Sendable {
+        package let value: JSONValue
+        package let schema: JSONObject
+        /// A path consisting solely of property names, or nil for any other schema position.
+        package let propertiesPath: [String]?
+    }
+
+    /// Compile normally and collect one annotation from schema positions in the input document.
+    /// Nil sites mean the annotation-only traversal exceeded its limits.
+    package static func compiling(
+        _ schema: JSONValue, registeredSchemas: [String: JSONValue], collectingAnnotation name: String,
+        limits: Limits = Limits()
+    ) throws(JSONSchemaError) -> (schema: JSONSchema, sites: [AnnotationSite]?) {
+        let compiled = try compile(schema, registeredSchemas: registeredSchemas, limits: limits, annotation: name)
+        return (JSONSchema(compiled, limits: limits), compiled.annotationSites)
+    }
+
+    private init(_ compiled: Compiler.Compiled, limits: Limits) {
+        root = compiled.root
+        nodes = compiled.nodes
+        dynamicAnchors = compiled.dynamicAnchors
+        self.limits = limits
+    }
+
+    private static func compile(
+        _ schema: JSONValue, registeredSchemas: [String: JSONValue], limits: Limits, annotation: String?
+    ) throws(JSONSchemaError) -> Compiler.Compiled {
         let isDraft7 = schema["$schema"]?.stringValue.map { JSONSchema.supportedDialects.contains($0) && $0.contains("draft-07") } ?? false
         // Compilation recurses once per level of the schema. A schema within `maxDepth` can
         // still need more stack than an unoptimized build leaves a handler, and whether it
         // compiles must not depend on the build: such a run is repeated on a large stack.
-        var outcome = Compiler.run(schema, registeredSchemas, isDraft7: isDraft7, limits: limits, stack: StackGuard())
+        var outcome = Compiler.run(
+            schema, registeredSchemas, isDraft7: isDraft7, limits: limits, stack: StackGuard(), annotation: annotation)
         if outcome.exhausted {
             outcome = onLargeStack(bytes: JSONSchema.largeStackBytes) {
                 Compiler.run(
                     schema, registeredSchemas, isDraft7: isDraft7, limits: limits,
-                    stack: StackGuard(budget: JSONSchema.largeStackBytes - (1 << 20)))
+                    stack: StackGuard(budget: JSONSchema.largeStackBytes - (1 << 20)), annotation: annotation)
             }
             if outcome.exhausted {
                 throw JSONSchemaError(reason: "the schema is nested too deeply to compile", pointer: "")
             }
         }
-        let compiled = try outcome.result.get()
-        root = compiled.root
-        nodes = compiled.nodes
-        dynamicAnchors = compiled.dynamicAnchors
-        self.limits = limits
+        return try outcome.result.get()
     }
 
     static let supportedDialects: Set<String> = [
@@ -449,6 +477,10 @@ private struct SchemaPointer: Hashable {
         JSONSchemaError(reason: reason, pointer: storage.render(index))
     }
 
+    func propertiesPath() -> [String]? {
+        storage.propertiesPath(index)
+    }
+
     final class Storage {
         private struct Segment: Hashable {
             let parent: Int?
@@ -467,6 +499,21 @@ private struct SchemaPointer: Hashable {
             segments.append(segment)
             indices[segment] = index
             return SchemaPointer(storage: self, index: index)
+        }
+
+        /// Reads alternating property names and keywords from the exact interned tokens.
+        func propertiesPath(_ index: Int) -> [String]? {
+            var path: [String] = []
+            var cursor = index
+            while cursor != 0 {
+                let name = segments[cursor]
+                guard let parent = name.parent, segments[parent].token == ExactString("properties"),
+                    let grandparent = segments[parent].parent
+                else { return nil }
+                path.append(name.token.text)
+                cursor = grandparent
+            }
+            return path.reversed()
         }
 
         /// Root labels are empty for the main schema and `registered:N` for other documents.
@@ -530,6 +577,7 @@ private struct Compiler {
     /// In draft-07 a `$ref` replaces its sibling keywords; from 2019-09 on it is applied alongside them.
     let isDraft7: Bool
     let stack: StackGuard
+    let annotation: String?
     var nodes: [Node] = []
     /// Pointer of an already compiled (or in-progress) subschema to its node, so recursive
     /// references terminate.
@@ -540,19 +588,25 @@ private struct Compiler {
     private var registeredDialects: [ExactString: Dialect] = [:]
     private var anchors: [ExactString: [ExactString: Anchor]] = [:]
     private var neededResources: Set<ExactString> = []
+    private var annotationSites: [JSONSchema.AnnotationSite] = []
+    private var contentRoots: [(schema: JSONValue, dialect: Dialect, depth: Int)] = []
 
     struct Compiled {
         var root: Int
         var nodes: [Node]
         var dynamicAnchors: [ExactString: [ExactString: Int]]
+        var annotationSites: [JSONSchema.AnnotationSite]?
     }
 
     /// Compiles a whole document. Whether it ran out of stack is reported apart from the
     /// result, which is not to be trusted then.
     static func run(
-        _ schema: JSONValue, _ registeredSchemas: [String: JSONValue], isDraft7: Bool, limits: JSONSchema.Limits, stack: StackGuard
+        _ schema: JSONValue, _ registeredSchemas: [String: JSONValue], isDraft7: Bool, limits: JSONSchema.Limits,
+        stack: StackGuard, annotation: String?
     ) -> (result: Result<Compiled, JSONSchemaError>, exhausted: Bool) {
-        var compiler = Compiler(document: schema, registeredSchemas: registeredSchemas, limits: limits, isDraft7: isDraft7, stack: stack)
+        var compiler = Compiler(
+            document: schema, registeredSchemas: registeredSchemas, limits: limits, isDraft7: isDraft7, stack: stack,
+            annotation: annotation)
         do throws(JSONSchemaError) {
             guard !stack.isExhausted else { throw JSONSchemaError(reason: "out of stack", pointer: "") }
             try compiler.indexLocations()
@@ -566,7 +620,9 @@ private struct Compiler {
                 let compiled = named.compactMapValues { $0.dynamic ? compiler.byPointer[$0.pointer] : nil }
                 return compiled.isEmpty ? nil : compiled
             }
-            return (.success(Compiled(root: root, nodes: compiler.nodes, dynamicAnchors: dynamicAnchors)), stack.wasExhausted)
+            let sites = annotation.flatMap { compiler.collectContentAnnotations(named: $0) }
+            return (.success(Compiled(root: root, nodes: compiler.nodes, dynamicAnchors: dynamicAnchors,
+                annotationSites: sites)), stack.wasExhausted)
         } catch {
             return (.failure(error), stack.wasExhausted)
         }
@@ -688,7 +744,7 @@ private struct Compiler {
     private mutating func indexLocations() throws(JSONSchemaError) {
         let initial = URL(fileURLWithPath: "/.__limb_schema__/document")
         let defaultDialect = Dialect(isDraft7: isDraft7)
-        var pending: [(schema: JSONValue, pointer: SchemaPointer, base: URL, dialect: Dialect, depth: Int)] = []
+        var pending: [(schema: JSONValue, pointer: SchemaPointer, base: URL, dialect: Dialect, depth: Int, inMainDocument: Bool)] = []
         for (index, entry) in registeredSchemas.sorted(by: { $0.key < $1.key }).enumerated() {
             guard let base = URL(string: entry.key, encodingInvalidCharacters: false), base.scheme != nil, base.fragment == nil else {
                 throw JSONSchemaError(reason: "registered schema URI must be absolute and fragment-free", pointer: "")
@@ -700,10 +756,11 @@ private struct Compiler {
                     registeredDialects[ExactString(canonical.base.absoluteString)] = dialect
                 }
             }
-            pending.append((entry.value, pointers.intern("registered:\(index)", parent: nil), base, defaultDialect, 0))
+            pending.append((entry.value, pointers.intern("registered:\(index)", parent: nil), base, defaultDialect, 0, false))
         }
-        pending.append((document, pointers.root, initial, defaultDialect, 0))
-        while let (schema, pointer, inheritedBase, inheritedDialect, depth) = pending.popLast() {
+        pending.append((document, pointers.root, initial, defaultDialect, 0, true))
+        var ignoredAnnotationDepth: Int?
+        while let (schema, pointer, inheritedBase, inheritedDialect, depth, inMainDocument) = pending.popLast() {
             guard depth <= limits.maxDepth else {
                 throw pointer.error("schema nesting deeper than \(limits.maxDepth)")
             }
@@ -714,13 +771,14 @@ private struct Compiler {
             var base = inheritedBase
             var dialect = inheritedDialect
             if let declaration = object?["$schema"] {
-                guard depth == 0 || object?.contains("$id") == true, let uri = declaration.stringValue, let selected = self.dialect(at: uri) else {
+                guard let selected = declaredDialect(declaration, atResourceRoot: depth == 0 || object?.contains("$id") == true) else {
                     throw pointer.appending("$schema").error("unsupported JSON Schema dialect \(declaration)")
                 }
                 dialect = selected
             }
             let draft7 = dialect.isDraft7
-            let identifier = draft7 && object?.contains("$ref") == true ? nil : object?["$id"]
+            let replacesSiblings = draft7 && object?.contains("$ref") == true
+            let identifier = replacesSiblings ? nil : object?["$id"]
             var oldAnchor: String?
             if let identifier {
                 guard let id = identifier.stringValue, let parsed = uriReference(id, against: inheritedBase) else {
@@ -762,31 +820,108 @@ private struct Compiler {
                     try addAnchor(name, dynamic: dynamic, resource: resource, pointer: pointer, keyword: keyword)
                 }
             }
-            for (keyword, value) in object.reversed() {
-                guard dialect.uses(keyword) else { continue }
-                if Self.schemaKeywords.contains(keyword) {
-                    if !draft7 && keyword == "additionalItems" || draft7 && keyword.hasPrefix("unevaluated") { continue }
-                    let child = pointer.appending(keyword)
-                    if draft7, keyword == "items", let list = value.arrayValue {
-                        for i in list.indices.reversed() { pending.append((list[i], child.appending(String(i)), base, dialect, depth + 1)) }
+            if let annotation, inMainDocument {
+                // References to separately registered documents do not contribute HTTP annotations.
+                // Draft-07 $ref siblings stay indexed for reference lookup, but their
+                // annotations and those of their descendants are ignored.
+                if let ignored = ignoredAnnotationDepth, depth <= ignored { ignoredAnnotationDepth = nil }
+                if ignoredAnnotationDepth == nil {
+                    if replacesSiblings {
+                        ignoredAnnotationDepth = depth
                     } else {
-                        pending.append((value, child, base, dialect, depth + 1))
+                        if let value = object[annotation] {
+                            annotationSites.append(.init(value: value, schema: object, propertiesPath: pointer.propertiesPath()))
+                        }
+                        if let content = contentSchema(in: object, dialect: dialect) { contentRoots.append((content, dialect, 1)) }
                     }
-                } else if Self.schemaMapKeywords.contains(keyword) || keyword == "dependencies" {
-                    if draft7 && keyword == "dependentSchemas" { continue }
-                    let child = pointer.appending(keyword)
-                    for (name, entry) in (value.objectValue ?? [:]).reversed() {
-                        if keyword == "dependencies", entry.arrayValue != nil { continue }
-                        pending.append((entry, child.appending(name), base, dialect, depth + 1))
-                    }
-                } else if Self.schemaListKeywords.contains(keyword), keyword != "prefixItems" || !draft7,
-                    let list = value.arrayValue
-                {
-                    let child = pointer.appending(keyword)
-                    for i in list.indices.reversed() { pending.append((list[i], child.appending(String(i)), base, dialect, depth + 1)) }
                 }
             }
+            forEachSchemaChild(in: object, at: pointer, dialect: dialect) { child, path in
+                guard let path else { preconditionFailure("indexed schemas require a JSON Pointer") }
+                pending.append((child, path, base, dialect, depth + 1, inMainDocument))
+            }
         }
+    }
+
+    private func declaredDialect(_ declaration: JSONValue, atResourceRoot: Bool) -> Dialect? {
+        guard atResourceRoot, let uri = declaration.stringValue else { return nil }
+        return dialect(at: uri)
+    }
+
+    /// Uses the same schema positions for reference indexing and annotation discovery.
+    /// Pointer construction is only needed by the reference index.
+    private func forEachSchemaChild(
+        in object: JSONObject, at pointer: SchemaPointer?, dialect: Dialect, _ visit: (JSONValue, SchemaPointer?) -> Void
+    ) {
+        let draft7 = dialect.isDraft7
+        for (keyword, value) in object.reversed() {
+            guard dialect.uses(keyword) else { continue }
+            if Self.schemaKeywords.contains(keyword) {
+                if !draft7 && keyword == "additionalItems" || draft7 && keyword.hasPrefix("unevaluated") { continue }
+                let child = pointer?.appending(keyword)
+                if draft7, keyword == "items", let list = value.arrayValue {
+                    for i in list.indices.reversed() { visit(list[i], child?.appending(String(i))) }
+                } else {
+                    visit(value, child)
+                }
+            } else if Self.schemaMapKeywords.contains(keyword) || keyword == "dependencies" {
+                if draft7 && keyword == "dependentSchemas" { continue }
+                let child = pointer?.appending(keyword)
+                for (name, entry) in (value.objectValue ?? [:]).reversed() {
+                    if keyword == "dependencies", entry.arrayValue != nil { continue }
+                    visit(entry, child?.appending(name))
+                }
+            } else if Self.schemaListKeywords.contains(keyword), keyword != "prefixItems" || !draft7,
+                let list = value.arrayValue
+            {
+                let child = pointer?.appending(keyword)
+                for i in list.indices.reversed() { visit(list[i], child?.appending(String(i))) }
+            }
+        }
+    }
+
+    private func contentSchema(in object: JSONObject, dialect: Dialect) -> JSONValue? {
+        guard !dialect.isDraft7, dialect.uses("contentSchema") else { return nil }
+        return object["contentSchema"]
+    }
+
+    /// The 2020-12 content vocabulary gives `contentSchema` a schema-valued annotation.
+    /// Walk it for annotations without changing validation, reference resolution or budgets
+    /// for the compiled schema. These positions can never be a properties-only path.
+    private mutating func collectContentAnnotations(named name: String) -> [JSONSchema.AnnotationSite]? {
+        var pending = contentRoots
+        contentRoots = []
+        var remaining = limits.maxSubschemas
+        while let (schema, inheritedDialect, depth) = pending.popLast() {
+            guard remaining > 0, depth <= limits.maxDepth else { return nil }
+            remaining -= 1
+            guard let object = schema.objectValue else { continue }
+            let selectedDialect: Dialect?
+            if let declaration = object["$schema"] {
+                // A content schema can itself select a dialect if it identifies a resource.
+                selectedDialect = declaredDialect(declaration, atResourceRoot: object.contains("$id"))
+            } else {
+                selectedDialect = inheritedDialect
+            }
+            if selectedDialect?.isDraft7 == true, object.contains("$ref") { continue }
+            if let value = object[name] {
+                annotationSites.append(.init(value: value, schema: object, propertiesPath: nil))
+            }
+            // An unknown selection gives us no supported child positions.
+            guard let dialect = selectedDialect else { continue }
+            var exceeded = false
+            func append(_ child: JSONValue) {
+                guard pending.count < remaining, depth < limits.maxDepth else {
+                    exceeded = true
+                    return
+                }
+                pending.append((child, dialect, depth + 1))
+            }
+            if let content = contentSchema(in: object, dialect: dialect) { append(content) }
+            forEachSchemaChild(in: object, at: nil, dialect: dialect) { child, _ in append(child) }
+            if exceeded { return nil }
+        }
+        return annotationSites
     }
 
     private mutating func addAnchor(

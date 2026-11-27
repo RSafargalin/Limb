@@ -184,7 +184,7 @@ struct ClientExchangeTests {
             Issue.record("A response after the deadline should produce a timeout failure")
             return
         }
-        #expect(error == .timedOut(.unknown))
+        #expect(error as? ClientError == .timedOut(.unknown))
     }
 
     @Test(arguments: [false, true])
@@ -206,7 +206,7 @@ struct ClientExchangeTests {
             Issue.record("Late response changed the outcome selected when send returned")
             return
         }
-        #expect(error == expected)
+        #expect(error as? ClientError == expected)
         #expect(call.cancellationActions.isEmpty)
     }
 
@@ -607,6 +607,50 @@ struct ClientExchangeTests {
         await b.respond("long answer", from: .exchange(b.id))
         await transport.retire(b)
         #expect(try await long.value == "long answer")
+    }
+
+    @Test func legacySessionCloseRetiresClaimedRequestsWithoutInvokingCancellationHooks() async throws {
+        let transport = ExchangeTransport()
+        defer { Task { await transport.releaseSends() } }
+        let client = Client(
+            transport: transport, profile: .r2025_11_25, routing: .legacySession, maxPending: 3)
+        let cancelled = Task { try await client.request("caller cancellation", timeout: .seconds(10)) }
+        let first = Task { try await client.request("first pending", timeout: .seconds(10)) }
+        let second = Task { try await client.request("second pending", timeout: .seconds(10)) }
+        defer {
+            cancelled.cancel()
+            first.cancel()
+            second.cancel()
+        }
+        let cancelledCall = try await transport.call("caller cancellation")
+        let firstCall = try await transport.call("first pending")
+        let secondCall = try await transport.call("second pending")
+        try #require(cancelledCall.claim())
+        try #require(firstCall.claim())
+        try #require(secondCall.claim())
+
+        cancelled.cancel()
+        cancelled.cancel()
+        await #expect(throws: ClientError.cancelled(.unknown)) { try await cancelled.value }
+        #expect(cancelledCall.cancellationActions == ["cancelExchange"])
+        #expect(await transport.closeCount == 0)
+        await transport.retire(cancelledCall)
+
+        async let firstClose: Void = client.close()
+        async let secondClose: Void = client.close()
+        _ = await (firstClose, secondClose)
+
+        await #expect(throws: ClientError.closedDuringRequest(.unknown)) { try await first.value }
+        await #expect(throws: ClientError.closedDuringRequest(.unknown)) { try await second.value }
+        for call in [firstCall, secondCall] {
+            await call.respond("late response", from: .exchange(call.id))
+            await call.receive(.exchangeEnded(call.id))
+            #expect(call.cancellationActions.isEmpty)
+        }
+        #expect(cancelledCall.cancellationActions == ["cancelExchange"])
+        #expect(await transport.closeCount == 1)
+        #expect(await transport.receivedSendCount == 3)
+        #expect(await transport.finishedSendCount == 3)
     }
 
     @Test func closeIsIdempotentAndRejectsNewRequests() async throws {

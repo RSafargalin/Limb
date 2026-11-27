@@ -8,6 +8,18 @@ public enum ClientDelivery: Sendable, Equatable {
     case unknown
 }
 
+/// Preparation failures in the Streamable HTTP transport.
+public enum ClientHTTPPreparationError: Sendable, Equatable {
+    case unavailableTool
+    case invalidHeaderValue
+    case headersTooLarge
+    case catalogLimit
+    case catalogLost
+    case catalogRejected(status: Int)
+    case catalogRPCError(MCPError)
+    case invalidCatalog
+}
+
 /// Local failures of the client. JSON-RPC errors from the peer are thrown as `MCPError`.
 public enum ClientError: Error, Sendable, Equatable {
     case recovering
@@ -17,6 +29,8 @@ public enum ClientError: Error, Sendable, Equatable {
     case connectionLost(ClientDelivery)
     case protocolViolation(ClientDelivery)
     case httpRejected(status: Int, delivery: ClientDelivery)
+    case httpAuthorizationRejected(status: Int, challenges: [String], delivery: ClientDelivery)
+    case httpPreparationFailed(reason: ClientHTTPPreparationError, delivery: ClientDelivery)
     case closedDuringRequest(ClientDelivery)
     case closed
     case overloaded
@@ -78,6 +92,7 @@ public actor Client {
     }
 
     private nonisolated let connection: Connection
+    package nonisolated let transportAdmission = ClientTransportAdmission()
     private var transport: any ClientTransport {
         guard case .session(let transport) = connection else { preconditionFailure("Expected a physical MCP session") }
         return transport
@@ -90,6 +105,7 @@ public actor Client {
     nonisolated let work: ClientWorkPool
     nonisolated let inputHandlers: ClientInputHandlers?
     nonisolated let serverIdentity: String?
+    nonisolated let httpToolFilter: (@Sendable ([JSONValue]) -> [JSONValue])?
     private let legacyInput: ClientLegacyInput?
     public nonisolated var protocolVersion: ProtocolVersion { profile.version }
     private nonisolated let peerInfo: Implementation?
@@ -102,7 +118,7 @@ public actor Client {
         if let recovery { return recovery.peer.capabilities }
         return peerCapabilities
     }
-    private let routing: ClientRouting
+    private nonisolated let routing: ClientRouting
     private let maxPending: Int
     private let reportsDisconnectedSession: Bool
     private nonisolated let progressQuota: ClientWorkQuota
@@ -124,7 +140,8 @@ public actor Client {
         maxPending: Int = 128, lastIssuedRequestID: Int = 0,
         serverInfo: Implementation? = nil, serverCapabilities: JSONObject? = nil,
         inputHandlers: ClientInputHandlers? = nil, serverIdentity: String? = nil,
-        legacyInput: ClientLegacyInput? = nil, executionQuotas: ClientExecutionQuotas? = nil
+        legacyInput: ClientLegacyInput? = nil, executionQuotas: ClientExecutionQuotas? = nil,
+        httpToolFilter: (@Sendable ([JSONValue]) -> [JSONValue])? = nil
     ) {
         precondition(lastIssuedRequestID >= 0)
         self.connection = .session(transport)
@@ -139,13 +156,14 @@ public actor Client {
         self.peerCapabilities = serverCapabilities
         self.inputHandlers = inputHandlers
         self.serverIdentity = serverIdentity
+        self.httpToolFilter = httpToolFilter
         self.legacyInput = legacyInput
     }
 
     private init(session: Client, limit: Int, recovery: ClientRecovery) {
         self.connection = .recovering(recovery)
         self.profile = session.profile
-        self.routing = .sharedChannel
+        self.routing = session.routing
         self.maxPending = limit
         self.reportsDisconnectedSession = false
         self.work = ClientWorkPool(limit: limit)
@@ -155,17 +173,27 @@ public actor Client {
         self.peerCapabilities = nil
         self.inputHandlers = nil
         self.serverIdentity = session.serverIdentity
+        self.httpToolFilter = nil
         self.legacyInput = nil
     }
 
     deinit {
-        if let recovery { Task { await recovery.close() } }
+        if let recovery {
+            Task { await recovery.close() }
+        } else if httpToolFilter != nil, case .session(let transport) = connection {
+            Task { await transport.close() }
+        }
     }
 
-    package static func withStdioRecovery(
+    package static func withSessionRecovery(
         _ session: Client, limit: Int, backoff: Duration, reconnect: @escaping @Sendable (Int) async throws -> Client
     ) async throws -> Client {
-        let recovery = ClientRecovery(session: session, limit: limit, backoff: backoff, reconnect: reconnect)
+        let restoresSubscriptions: Bool
+        if case .legacySession = session.routing { restoresSubscriptions = session.legacySubscriptionTransport != nil }
+        else { restoresSubscriptions = true }
+        let recovery = ClientRecovery(
+            session: session, limit: limit, backoff: backoff,
+            restoresSubscriptions: restoresSubscriptions, reconnect: reconnect)
         do {
             try await recovery.start()
         } catch {
@@ -215,7 +243,8 @@ public actor Client {
     }
 
     func exchange(
-        _ method: String, params: JSONObject, options: ClientRequestOptions, progress shared: ClientProgressDelivery? = nil
+        _ method: String, params: JSONObject, options: ClientRequestOptions,
+        progress shared: ClientProgressDelivery? = nil, httpRetry: ClientHTTPRetry? = nil
     ) async throws -> ClientExchangeResult {
         try ensureOpen()
         guard !Task.isCancelled else { throw ClientError.cancelled(.notSent) }
@@ -240,7 +269,7 @@ public actor Client {
         }
         let request = ClientRequest(
             id: id, method: method, params: params, profile: profile,
-            deadline: deadline
+            deadline: deadline, httpRetry: httpRetry
         )
         let submission = ClientSubmission(
             cancellation: profile.hasInitialize && request.method == "initialize" ? .abortBootstrap : .cancelExchange,
@@ -259,8 +288,42 @@ public actor Client {
         return ClientExchangeResult(value: value, retirement: sending[id]?.task)
     }
 
+    private nonisolated var legacySubscriptionTransport: (any ClientLegacySubscriptionTransport)? {
+        guard profile.legacySubscriptions, case .session(let transport) = connection else { return nil }
+        return transport as? any ClientLegacySubscriptionTransport
+    }
+
+    nonisolated var usesLegacyHTTPSubscriptions: Bool { legacySubscriptionTransport != nil }
+
+    package func legacyBackgroundTransport() async throws -> ClientTransportTarget? {
+        guard case .legacySession = routing else { return nil }
+        if let recovery {
+            let session = try await recovery.session()
+            return try await session.legacyBackgroundTransport()
+        }
+        try ensureOpen()
+        return backgroundTarget()
+    }
+
+    private func backgroundTarget() -> ClientTransportTarget {
+        ClientTransportTarget(
+            transport: transport, admission: transportAdmission,
+            receive: { [weak self] event in await self?.receive(event) },
+            receiveBackgroundNotification: { [weak self] method, params, retention, owners, recovery in
+                await self?.receiveBackgroundNotification(
+                    method, params: params, retaining: retention, owners: owners, recovery: recovery) ?? false
+            },
+            readyBackgroundSubscriptions: { [weak self] owners, recovery in
+                await self?.beginLegacyRegistrations(owners, recovery: recovery)
+            },
+            finishBackgroundSubscriptions: { [weak self] owners, error, openingError in
+                await self?.finishBackgroundSubscriptions(owners, error: error, openingError: openingError)
+            })
+    }
+
     /// Close the client and wait for the adapter to release its resources.
     public func close() async {
+        transportAdmission.stop(.closed)
         if let recovery { await recovery.close(); return }
         work.close()
         await beginClose(channelLost: false).value
@@ -304,6 +367,14 @@ public actor Client {
             Task { await self?.removeLogStream(id) }
         }
         logStreams[id] = continuation
+        if usesLegacyHTTPSubscriptions {
+            // Keep the buffer in the inner stream and release its frame reservation
+            // only when the application asks for the next message.
+            return AsyncStream(unfolding: {
+                var iterator = stream.makeAsyncIterator()
+                return await iterator.next()?.withoutRetention()
+            })
+        }
         return stream
     }
 
@@ -379,7 +450,20 @@ public actor Client {
             guard routing.accepts(source, for: id) else { return }
             respond(id, with: result)
         case .notification(let source, let method, let params):
+            if case .legacyBackground = source, Task.isCancelled { return }
             receiveNotification(method, params: params, source: source)
+        case .retainedLegacyNotification(let source, let method, let params, let retain):
+            guard shutdown == nil, !Task.isCancelled, case .legacySession = routing else { return }
+            switch source {
+            case .exchange, .resumedExchange:
+                if method == "notifications/message" {
+                    receiveLog(params, source: source, retain: retain)
+                } else {
+                    _ = receiveLegacySubscriptionNotification(method, params: params, retain: retain)
+                }
+            default:
+                break
+            }
         case .uncorrelatedError(let id, let error):
             guard routing.accepts(.exchange(id), for: id) else { return }
             respond(id, with: .failure(error))
@@ -389,6 +473,18 @@ public actor Client {
         case .httpRejected(let id, let status):
             guard routing.accepts(.exchange(id), for: id) else { return }
             fail(id, with: .httpRejected(status))
+        case .httpAuthorizationFailure(let id, let failure):
+            guard routing.accepts(.exchange(id), for: id) else { return }
+            fail(id, with: .httpAuthorizationFailure(failure))
+        case .httpAuthorizationRejected(let id, let status, let challenges):
+            guard routing.accepts(.exchange(id), for: id) else { return }
+            fail(id, with: .httpAuthorizationRejected(status, challenges))
+        case .httpPreparationFailed(let id, let reason):
+            guard routing.accepts(.exchange(id), for: id) else { return }
+            fail(id, with: .httpPreparationFailed(reason))
+        case .workOverloaded(let id):
+            guard routing.accepts(.exchange(id), for: id) else { return }
+            fail(id, with: .workOverloaded)
         case .requestTooLarge(let id, let bytes, let limit):
             fail(id, with: .requestTooLarge(bytes: bytes, limit: limit))
         case .sendFailed(let id, let provenNotSent):
@@ -396,6 +492,16 @@ public actor Client {
         case .exchangeEnded(let id):
             guard routing.accepts(.exchange(id), for: id) else { return }
             fail(id, with: .exchangeLost())
+        case .exchangeTimedOut(let id):
+            guard routing.accepts(.exchange(id), for: id) else { return }
+            fail(id, with: .timedOut)
+        case .legacySessionExpired(let id):
+            guard case .legacySession = routing else { return }
+            if legacySubscriptions.transitions[id] == nil { fail(id, with: .httpRejected(404)) }
+            _ = beginClose(channelLost: true)
+        case .legacyBackgroundSessionExpired:
+            guard case .legacySession = routing, shutdown == nil else { return }
+            _ = beginClose(channelLost: true)
         case .channelEnded:
             _ = beginClose(channelLost: true)
         }
@@ -407,26 +513,13 @@ public actor Client {
             return
         }
         if profile.legacySubscriptions, routing.acceptsUnsolicitedLegacy(source) {
-            receiveLegacySubscriptionNotification(method, params: params)
+            _ = receiveLegacySubscriptionNotification(method, params: params)
         }
         switch method {
         case "notifications/progress":
-            guard let value = params[MetaKey.progressToken], let id = RequestID(json: value),
-                  routing.accepts(source, for: id), let entry = pending[id],
-                  let progress = entry.progress, entry.submission.acceptsProgress,
-                  let number = params["progress"]?.numberValue,
-                  entry.lastProgress.map({ $0 < number }) ?? true, number.doubleValue.isFinite else { return }
-            do {
-                let total: Double? = try params.wireOptional("total")
-                let message: String? = try params.wireOptional("message")
-                pending[id]?.lastProgress = number
-                progress.continuation.yield(ClientProgress(progress: number.doubleValue, total: total, message: message))
-            } catch {
-                // An invalid notification has no effect on the exchange.
-            }
+            _ = receiveProgress(params, source: source)
         case "notifications/message":
-            guard !logStreams.isEmpty, routing.acceptsLog(source), let log = try? ClientLogMessage(params) else { return }
-            for continuation in logStreams.values { continuation.yield(log) }
+            receiveLog(params, source: source)
         case "notifications/elicitation/complete":
             guard routing.acceptsUnsolicitedLegacy(source),
                   let id = params["elicitationId"]?.stringValue else { return }
@@ -434,6 +527,82 @@ public actor Client {
         default:
             break
         }
+    }
+
+    private func receiveBackgroundNotification(
+        _ method: String, params: JSONObject, retaining retention: any Sendable, owners: [UInt64],
+        recovery: ClientBackgroundRecovery?
+    ) -> Bool {
+        guard shutdown == nil, !Task.isCancelled, case .legacySession = routing else { return false }
+        let publish = {
+            switch method {
+            case "notifications/progress":
+                self.receiveProgress(params, source: .legacyBackground, retaining: retention)
+            case "notifications/message":
+                self.receiveLog(params, source: .legacyBackground) { retention }
+            default:
+                self.receiveLegacySubscriptionNotification(method, params: params, owners: owners) { retention }
+            }
+        }
+        return recovery?.admit(publish) ?? publish()
+    }
+
+    private func beginLegacyRegistrations(_ owners: [UInt64], recovery: ClientBackgroundRecovery?) {
+        guard shutdown == nil, !Task.isCancelled else { return }
+        let register = {
+            for owner in owners { self.beginLegacyRegistration(owner) }
+            return false
+        }
+        _ = recovery?.admit(register) ?? register()
+    }
+
+    private func finishBackgroundSubscriptions(_ owners: [UInt64], error: (any Error)?, openingError: any Error) {
+        for owner in owners {
+            let terminal = legacySubscriptions.leases[owner]?.opening != nil ? openingError : error
+            endLegacyLease(owner, ending: terminal.map(LegacyLeaseEnd.failed) ?? .cancelled)
+        }
+    }
+
+    private func receiveProgress(
+        _ params: JSONObject, source: ClientResponseSource, retaining retention: (any Sendable)? = nil
+    ) -> Bool {
+        let requiresStartedPayload: Bool = if case .legacyBackground = source { true } else { false }
+        guard let value = params[MetaKey.progressToken], let id = RequestID(json: value),
+              routing.acceptsProgress(source, for: id), let entry = pending[id],
+              let progress = entry.progress, entry.submission.acceptsProgress(requiringStartedPayload: requiresStartedPayload),
+              let number = params["progress"]?.numberValue,
+              entry.lastProgress.map({ $0 < number }) ?? true, number.doubleValue.isFinite else { return false }
+        do {
+            let total: Double? = try params.wireOptional("total")
+            let message: String? = try params.wireOptional("message")
+            pending[id]?.lastProgress = number
+            return progress.yield(
+                ClientProgress(progress: number.doubleValue, total: total, message: message), retaining: retention)
+        } catch {
+            // An invalid notification has no effect on the exchange.
+            return false
+        }
+    }
+
+    @discardableResult
+    private func receiveLog(
+        _ params: JSONObject, source: ClientResponseSource, retain: (() -> (any Sendable)?)? = nil
+    ) -> Bool {
+        guard !logStreams.isEmpty, routing.acceptsLog(source),
+              var log = try? ClientLogMessage(params) else { return false }
+        if let retain {
+            guard let reservation = retain() else { return false }
+            log.retainFrame(reservation)
+        }
+        var accepted = false
+        for continuation in logStreams.values {
+            switch continuation.yield(log) {
+            case .enqueued, .dropped: accepted = true
+            case .terminated: break
+            @unknown default: break
+            }
+        }
+        return accepted
     }
 
     private func submission(for id: RequestID) -> ClientSubmission? {
@@ -493,6 +662,7 @@ public actor Client {
     }
 
     private func beginClose(channelLost: Bool) -> Task<Void, Never> {
+        transportAdmission.stop(channelLost ? .connectionLost(.notSent) : .closed)
         // The reader can report EOF while an explicit close is still draining sends.
         if channelLost {
             work.channelEnded()
@@ -500,16 +670,27 @@ public actor Client {
             for send in subscriptionSends.values { _ = send.submission.finish(.connectionLost) }
         }
         if let shutdown { return shutdown }
+        let ending: ClientSubmission.Ending
+        if channelLost {
+            ending = .connectionLost
+        } else if case .legacySession = routing {
+            ending = .transportClosing
+            // The transport cancels its HTTP workers and controls as a group.
+            // Withdraw cancellation notifications queued by earlier local outcomes.
+            for send in sending.values { _ = send.submission.finish(ending) }
+        } else {
+            ending = .closed
+        }
         shutdownChannelLost = channelLost
         for continuation in logStreams.values { continuation.finish() }
         logStreams.removeAll()
         legacyInput?.close()
-        if profile.legacySubscriptions { closeLegacySubscriptions(channelLost: channelLost) }
+        let legacyRetirements = profile.legacySubscriptions ? closeLegacySubscriptions(channelLost: channelLost) : []
         for id in pending.keys {
-            fail(id, with: channelLost ? .connectionLost : .closed)
+            fail(id, with: ending)
         }
         for id in subscriptions.keys {
-            if let (subscription, outcome) = takeSubscription(id, ending: channelLost ? .connectionLost : .closed),
+            if let (subscription, outcome) = takeSubscription(id, ending: ending),
                case .failure(let error) = outcome {
                 subscription.finish(!channelLost && subscription.opening == nil ? nil : error)
             }
@@ -518,6 +699,7 @@ public actor Client {
         let shutdown = Task { [transport] in
             await transport.close()
             for send in sends { await send.value }
+            for retirement in legacyRetirements { retirement.finish() }
         }
         self.shutdown = shutdown
         if channelLost { disconnectObserver?.yield(()) }
@@ -536,13 +718,21 @@ extension Client {
         guard timeout > .zero, timeout <= .seconds(Int32.max), bufferSize > 0 else {
             throw ClientSubscriptionError.invalidOptions
         }
+        if profile.legacySubscriptions, case .legacySession = routing, bufferSize > 128 {
+            throw ClientSubscriptionError.invalidOptions
+        }
         if let recovery {
             return try await recovery.subscribe(filter: filter, timeout: timeout, bufferSize: bufferSize, owner: self)
         }
         try ensureOpen()
         guard !Task.isCancelled else { throw ClientError.cancelled(.notSent) }
-        if profile.legacySubscriptions, case .sharedChannel = routing {
-            return try await subscribeLegacy(filter: filter, timeout: timeout, bufferSize: bufferSize)
+        if profile.legacySubscriptions {
+            if case .sharedChannel = routing {
+                return try await subscribeLegacy(filter: filter, timeout: timeout, bufferSize: bufferSize, background: nil)
+            }
+            if let background = legacySubscriptionTransport {
+                return try await subscribeLegacy(filter: filter, timeout: timeout, bufferSize: bufferSize, background: background)
+            }
         }
         guard profile.hasSubscriptionsListen else { throw ClientSubscriptionError.unsupportedVersion(protocolVersion) }
         guard subscriptionSends.count < maxPending else { throw ClientError.overloaded }
@@ -598,7 +788,7 @@ extension Client {
     private func stopSubscription(_ id: RequestID, error: (any Error)? = nil) {
         guard let (subscription, outcome) = takeSubscription(id, ending: .cancelled),
               case .failure(let failure) = outcome else { return }
-        if case .cancelled = failure {
+        if let clientError = failure as? ClientError, case .cancelled = clientError {
             subscription.finish(error ?? (subscription.opening != nil ? failure : nil))
         } else {
             subscription.finish(failure)
@@ -633,7 +823,7 @@ extension Client {
         if method == "notifications/subscriptions/acknowledged" {
             acknowledgeSubscription(id, subscription: subscription, params: params)
         } else if let event = subscription.confirmed?.event(method: method, params: params) {
-            if case .dropped = subscription.events.yield(event) {
+            if case .dropped = subscription.events.yield(.init(event: event)) {
                 stopSubscription(id, error: ClientSubscriptionError.bufferOverflow)
             }
         } else {
@@ -676,9 +866,11 @@ extension Client {
     }
 
     private func subscribeLegacy(
-        filter requested: ClientSubscriptionFilter, timeout: Duration, bufferSize: Int
+        filter requested: ClientSubscriptionFilter, timeout: Duration, bufferSize: Int,
+        background: (any ClientLegacySubscriptionTransport)?
     ) async throws -> ClientSubscription {
-        guard legacySubscriptions.leases.count < maxPending, legacySubscriptions.lastLeaseID < UInt64.max else {
+        let releases = background == nil ? 0 : legacySubscriptions.releases.count
+        guard legacySubscriptions.leases.count + releases < maxPending, legacySubscriptions.lastLeaseID < UInt64.max else {
             throw ClientError.overloaded
         }
         let filter = ClientLegacySubscriptions.filter(requested, capabilities: serverCapabilities)
@@ -687,59 +879,93 @@ extension Client {
         legacySubscriptions.lastLeaseID += 1
         let owner = legacySubscriptions.lastLeaseID
         let deadline = clock.now + timeout
-        let opened: ClientLegacySubscriptions.Opened = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                guard !Task.isCancelled else {
-                    continuation.resume(throwing: ClientError.cancelled(.notSent))
-                    return
-                }
-                let (stream, events) = ClientSubscription.Stream.makeStream(bufferingPolicy: .bufferingOldest(bufferSize))
-                events.onTermination = { [weak self] termination in
-                    if case .cancelled = termination { Task { await self?.endLegacyLease(owner, ending: .cancelled) } }
-                }
-                let (release, retired) = AsyncStream<Void>.makeStream()
-                let retirement = Task { for await _ in release {} }
-                let timer = Task { [weak self] in
-                    do { try await ContinuousClock().sleep(until: deadline) }
-                    catch { return }
-                    await self?.endLegacyOpening(owner, ending: .timedOut)
-                }
-                legacySubscriptions.leases[owner] = .init(
-                    keys: keys, events: events, retired: retired, retirement: retirement, filter: filter,
-                    opening: .init(stream: stream, continuation: continuation, deadline: deadline, timer: timer),
-                    awaiting: Set(keys))
-                legacySubscriptions.addOwner(owner, keys: keys)
-                for key in keys {
-                    switch legacySubscriptions.resources[key]?.registration {
-                    case .registered:
-                        resolveLegacyOwner(owner, key: key, error: nil, delivery: .notSent)
-                    case .unknown:
-                        resolveLegacyOwner(
-                            owner, key: key, error: ClientSubscriptionError.legacyResourceStateUnknown(uri: key.text),
-                            delivery: .notSent)
-                    default:
-                        break
+        let (release, retired) = AsyncStream<Void>.makeStream()
+        let retirement = Task { for await _ in release {} }
+        let opened: ClientLegacySubscriptions.Opened
+        do {
+            opened = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    guard !Task.isCancelled else {
+                        retired.finish()
+                        continuation.resume(throwing: ClientError.cancelled(.notSent))
+                        return
+                    }
+                    let (stream, events) = ClientSubscription.Stream.makeStream(bufferingPolicy: .bufferingOldest(bufferSize))
+                    events.onTermination = { [weak self] termination in
+                        if case .cancelled = termination { Task { await self?.endLegacyLease(owner, ending: .cancelled) } }
+                    }
+                    let timer = Task { [weak self] in
+                        do { try await ContinuousClock().sleep(until: deadline) }
+                        catch { return }
+                        await self?.endLegacyOpening(owner, ending: .timedOut)
+                    }
+                    let needsBackground = background != nil && (filter != ClientSubscriptionFilter() || !keys.isEmpty)
+                    legacySubscriptions.leases[owner] = .init(
+                        keys: keys, events: events, retired: retired, retirement: retirement, filter: filter,
+                        opening: .init(stream: stream, continuation: continuation, deadline: deadline, timer: timer),
+                        bufferSize: bufferSize, backgroundReady: !needsBackground, awaiting: Set(keys))
+                    legacySubscriptions.addOwner(owner, keys: keys)
+                    if let background, needsBackground {
+                        let target = backgroundTarget()
+                        legacySubscriptions.leases[owner]?.background = Task { [weak self] in
+                            do {
+                                try await background.attachSubscriptionBackground(owner: owner, target: target, until: deadline)
+                            } catch {
+                                await self?.endLegacyOpening(owner, ending: .failed(error))
+                            }
+                        }
+                    } else {
+                        beginLegacyRegistration(owner)
                     }
                 }
-                completeLegacyOpening(owner)
-                collectLegacyReleases()
-                pumpLegacyTransitions()
+            } onCancel: {
+                Task { await self.endLegacyOpening(owner, ending: .cancelled) }
             }
-        } onCancel: {
-            Task { await self.endLegacyOpening(owner, ending: .cancelled) }
+        } catch {
+            if background != nil { await retirement.value }
+            throw error
         }
         if Task.isCancelled {
             endLegacyLease(owner, ending: .cancelled)
+            if background != nil { await retirement.value }
             throw ClientError.cancelled(opened.delivery)
         }
         return opened.handle
     }
 
+    private func beginLegacyRegistration(_ owner: UInt64) {
+        guard let lease = legacySubscriptions.leases[owner], let opening = lease.opening else { return }
+        guard clock.now < opening.deadline else {
+            endLegacyLease(owner, ending: .timedOut)
+            return
+        }
+        legacySubscriptions.leases[owner]?.backgroundReady = true
+        for key in lease.keys {
+            switch legacySubscriptions.resources[key]?.registration {
+            case .registered:
+                resolveLegacyOwner(owner, key: key, error: nil, delivery: .notSent)
+            case .unknown:
+                resolveLegacyOwner(
+                    owner, key: key, error: ClientSubscriptionError.legacyResourceStateUnknown(uri: key.text),
+                    delivery: .notSent)
+            case .transitioning(.subscribe, let id) where lease.background != nil:
+                updateLegacyTransitionDeadline(id, key: key)
+            default:
+                break
+            }
+        }
+        completeLegacyOpening(owner)
+        collectLegacyReleases()
+        pumpLegacyTransitions()
+    }
+
     private func resolveLegacyOwner(_ owner: UInt64, key: ExactString, error: (any Error)?, delivery: ClientDelivery) {
-        guard legacySubscriptions.leases[owner]?.awaiting.remove(key) != nil else { return }
+        guard legacySubscriptions.leases[owner]?.backgroundReady == true,
+              legacySubscriptions.leases[owner]?.awaiting.remove(key) != nil else { return }
         if delivery == .unknown { legacySubscriptions.leases[owner]?.opening?.delivery = delivery }
         if let error {
             legacySubscriptions.leases[owner]?.opening?.errors[key] = error
+            legacySubscriptions.leases[owner]?.opening?.prefix.removeAll { $0.key == key }
             legacySubscriptions.resources[key]?.owners.remove(owner)
         } else {
             legacySubscriptions.leases[owner]?.confirmed.insert(key)
@@ -752,7 +978,7 @@ extension Client {
             endLegacyLease(owner, ending: .timedOut)
             return
         }
-        guard lease.awaiting.isEmpty else { return }
+        guard lease.backgroundReady, lease.awaiting.isEmpty else { return }
         var filter = lease.filter
         filter.resourceSubscriptions = lease.keys.filter { lease.confirmed.contains($0) }.map(\.text)
         if filter == ClientSubscriptionFilter(), let error = lease.keys.lazy.compactMap({ opening.errors[$0] }).first {
@@ -760,6 +986,7 @@ extension Client {
             return
         }
         opening.timer.cancel()
+        for item in opening.prefix { lease.events.yield(item.entry) }
         legacySubscriptions.leases[owner]?.opening = nil
         let handle = ClientSubscription(confirmedFilter: filter, stream: opening.stream, retirement: lease.retirement) { [self] in
             await endLegacyLease(owner, ending: .cancelled)
@@ -784,20 +1011,46 @@ extension Client {
                     _ = submission?.finish(.cancelled)
                     fail(id, with: .cancelled)
                 }
-                if submission?.delivery == .unknown { delivery = .unknown }
+                if !resource.owners.isEmpty, lease.background != nil { updateLegacyTransitionDeadline(id, key: key) }
+                if submission?.delivery == .unknown,
+                   lease.background == nil || submission?.hasStartedPayload == true { delivery = .unknown }
             }
-            // An opening waiter behind an unsubscribe has no registration to release.
-            if lease.confirmed.contains(key), resource.owners.isEmpty { released.insert(key) }
+            if resource.owners.isEmpty {
+                if lease.background != nil {
+                    // The last HTTP owner can inherit a registration before GET readiness.
+                    // Read the registry again because settling a send can change its state.
+                    if legacySubscriptions.retiring[key] != nil
+                        || legacySubscriptions.resources[key]?.needsRetirement == true {
+                        released.insert(key)
+                    }
+                } else if lease.confirmed.contains(key) {
+                    released.insert(key)
+                }
+            }
             legacySubscriptions.discardIfUnowned(key)
         }
-        let error = ending.error(opening: lease.opening != nil, delivery: delivery)
+        let error: (any Error)?
+        if lease.background != nil, let opening = lease.opening, clock.now >= opening.deadline {
+            error = ClientError.timedOut(delivery)
+        } else {
+            error = ending.error(opening: lease.opening != nil, delivery: delivery)
+        }
         lease.opening?.timer.cancel()
         lease.opening?.continuation.resume(throwing: error ?? ClientError.cancelled(delivery))
         lease.events.finish(throwing: error)
-        if released.isEmpty {
+        if let attachment = lease.background, let background = legacySubscriptionTransport {
+            attachment.cancel()
+            legacySubscriptions.releases[owner] = .init(keys: released, retired: lease.retired, closingBackground: true)
+            Task {
+                await background.closeSubscriptionBackground(owner: owner)
+                await attachment.value
+                legacySubscriptions.releases[owner]?.closingBackground = false
+                collectLegacyReleases()
+            }
+        } else if released.isEmpty {
             lease.retired.finish()
         } else {
-            legacySubscriptions.releases[owner] = .init(keys: released, retired: lease.retired)
+            legacySubscriptions.releases[owner] = .init(keys: released, retired: lease.retired, closingBackground: false)
         }
         collectLegacyReleases()
         pumpLegacyTransitions()
@@ -809,7 +1062,7 @@ extension Client {
             release.keys = release.keys.filter { key in
                 legacySubscriptions.retiring[key] != nil || legacySubscriptions.resources[key]?.needsRetirement == true
             }
-            if release.keys.isEmpty {
+            if release.keys.isEmpty, !release.closingBackground {
                 legacySubscriptions.releases.removeValue(forKey: id)
                 release.retired.finish()
             } else {
@@ -828,13 +1081,21 @@ extension Client {
             canSubscribe: openSlots > 0, canUnsubscribe: releaseSlots > 0
         ) {
             guard let id = try? issueRequestID() else { return }
-            let writeDeadline = clock.now + .seconds(15)
+            let httpSubscribe = operation == .subscribe && legacySubscriptionTransport != nil
+            let now = clock.now
+            // In HTTP the last live owner cancels this I/O. The payload gate uses the
+            // live collective deadline because another owner may join an in-flight URI.
+            let writeDeadline = now + .seconds(httpSubscribe ? Int64(Int32.max) : 15)
             let request = ClientRequest(
                 id: id, method: operation.rawValue, params: ["uri": .string(key.text)], profile: profile, deadline: writeDeadline)
-            // Owners set independent opening deadlines. A shared subscribe can keep receiving
-            // after the write deadline until its last waiting owner leaves.
-            let deadline = operation == .subscribe ? clock.now + .seconds(Int32.max) : writeDeadline
-            let submission = ClientSubmission(cancellation: .cancelExchange, deadline: deadline)
+            let deadline: ContinuousClock.Instant
+            if httpSubscribe {
+                guard let latest = legacyTransitionDeadline(key) else { return }
+                deadline = latest
+            } else {
+                deadline = operation == .subscribe ? now + .seconds(Int32.max) : writeDeadline
+            }
+            let submission = ClientSubmission(cancellation: .cancelExchange, deadline: deadline, shared: httpSubscribe)
             let timer: Task<Void, Never>?
             if operation == .unsubscribe {
                 releaseSlots -= 1
@@ -851,6 +1112,19 @@ extension Client {
             legacySubscriptions.transitions[id] = .init(key: key, operation: operation, timer: timer)
             legacySubscriptions.retiring[key] = id
             subscriptionSends[id] = startSend(request, submission: submission)
+        }
+    }
+
+    private func legacyTransitionDeadline(_ key: ExactString) -> ContinuousClock.Instant? {
+        legacySubscriptions.resources[key]?.owners.compactMap { owner in
+            guard let lease = legacySubscriptions.leases[owner], lease.backgroundReady else { return nil }
+            return lease.opening?.deadline
+        }.max()
+    }
+
+    private func updateLegacyTransitionDeadline(_ id: RequestID, key: ExactString) {
+        if let latest = legacyTransitionDeadline(key) {
+            subscriptionSends[id]?.submission.updateSharedDeadline(latest)
         }
     }
 
@@ -883,7 +1157,13 @@ extension Client {
             }
         case .failure(let localError): error = localError
         }
-        let delivery = submission.delivery
+        // An HTTP writer cannot have delivered the mutation before first payload demand.
+        let delivery: ClientDelivery
+        if case .failure = outcome, legacySubscriptionTransport != nil, !submission.hasStartedPayload {
+            delivery = .notSent
+        } else {
+            delivery = submission.delivery
+        }
         switch (transition.operation, error) {
         case (.subscribe, nil):
             legacySubscriptions.resources[key]?.registration = .registered
@@ -910,57 +1190,110 @@ extension Client {
         return true
     }
 
-    private func receiveLegacySubscriptionNotification(_ method: String, params: JSONObject) {
-        guard !legacySubscriptions.leases.isEmpty, ClientLegacySubscriptions.hasValidMetadata(params) else { return }
-        switch method {
-        case "notifications/tools/list_changed", "notifications/prompts/list_changed", "notifications/resources/list_changed":
-            for (owner, lease) in legacySubscriptions.leases {
-                if let event = lease.filter.event(method: method, params: params) { yieldLegacy(event, to: owner) }
-            }
-        case "notifications/resources/updated":
-            guard let uri = params["uri"]?.stringValue else { return }
-            let changed = ExactString(uri)
-            for (owner, lease) in legacySubscriptions.leases {
-                for key in lease.keys where lease.confirmed.contains(key) {
-                    let event: ClientSubscriptionEvent = key == changed ? .resourceUpdated(uri: uri) : .resourceInvalidated(uri: key.text)
-                    if !yieldLegacy(event, to: owner) { break }
+    private func receiveLegacySubscriptionNotification(
+        _ method: String, params: JSONObject, owners: [UInt64]? = nil,
+        retain: (@Sendable () -> (any Sendable)?)? = nil
+    ) -> Bool {
+        guard !legacySubscriptions.leases.isEmpty, ClientLegacySubscriptions.hasValidMetadata(params) else { return false }
+        let changed = params["uri"]?.stringValue.map(ExactString.init)
+        var frame: (any Sendable)?
+        var attemptedRetention = false
+        var accepted = false
+        for owner in owners ?? Array(legacySubscriptions.leases.keys) {
+            guard let lease = legacySubscriptions.leases[owner] else { continue }
+            if let event = lease.filter.event(method: method, params: params) {
+                accepted = yieldLegacy(event, key: nil, to: owner, retain: retain,
+                    frame: &frame, attemptedRetention: &attemptedRetention) || accepted
+            } else if method == "notifications/resources/updated", let changed {
+                for key in lease.keys where lease.confirmed.contains(key) || pendingLegacyUpdate(key, lease: lease) {
+                    let event: ClientSubscriptionEvent = key == changed
+                        ? .resourceUpdated(uri: changed.text) : .resourceInvalidated(uri: key.text)
+                    guard yieldLegacy(event, key: key, to: owner, retain: retain,
+                        frame: &frame, attemptedRetention: &attemptedRetention) else { break }
+                    accepted = true
                 }
             }
-        default:
-            break
         }
+        return accepted
     }
 
-    @discardableResult
-    private func yieldLegacy(_ event: ClientSubscriptionEvent, to owner: UInt64) -> Bool {
-        guard let events = legacySubscriptions.leases[owner]?.events else { return false }
-        if case .dropped = events.yield(event) {
-            endLegacyLease(owner, ending: .failed(ClientSubscriptionError.bufferOverflow))
+    private func pendingLegacyUpdate(_ key: ExactString, lease: ClientLegacySubscriptions.Lease) -> Bool {
+        guard lease.background != nil, lease.backgroundReady, lease.awaiting.contains(key),
+              case .transitioning(.subscribe, let id) = legacySubscriptions.resources[key]?.registration else { return false }
+        return subscriptionSends[id]?.submission.hasStartedPayload == true
+    }
+
+    private func yieldLegacy(
+        _ event: ClientSubscriptionEvent, key: ExactString?, to owner: UInt64,
+        retain: (@Sendable () -> (any Sendable)?)?, frame: inout (any Sendable)?, attemptedRetention: inout Bool
+    ) -> Bool {
+        guard let lease = legacySubscriptions.leases[owner] else { return false }
+        var entry = ClientSubscription.Entry(event: event)
+        let overflow = LegacyLeaseEnd.failed(ClientSubscriptionError.bufferOverflow)
+        if let retain, let background = legacySubscriptionTransport {
+            if let opening = lease.opening, clock.now >= opening.deadline {
+                endLegacyLease(owner, ending: .timedOut)
+                return false
+            }
+            if !attemptedRetention {
+                attemptedRetention = true
+                frame = retain()
+            }
+            let uriBytes = if case .resourceInvalidated(let uri) = event { uri.utf8.count } else { 0 }
+            guard let frame, let record = background.reserveSubscriptionRecord(128 + uriBytes) else {
+                endLegacyLease(owner, ending: overflow)
+                return false
+            }
+            entry.frame = frame
+            entry.record = record
+            if let opening = lease.opening {
+                guard opening.prefix.count < lease.bufferSize else {
+                    endLegacyLease(owner, ending: overflow)
+                    return false
+                }
+                legacySubscriptions.leases[owner]?.opening?.prefix.append(.init(key: key, entry: entry))
+                return true
+            }
+        }
+        switch lease.events.yield(entry) {
+        case .enqueued: return true
+        case .dropped:
+            endLegacyLease(owner, ending: overflow)
+            return false
+        case .terminated:
+            return false
+        @unknown default:
             return false
         }
-        return true
     }
 
-    private func closeLegacySubscriptions(channelLost: Bool) {
+    private func closeLegacySubscriptions(channelLost: Bool) -> [AsyncStream<Void>.Continuation] {
+        let http = legacySubscriptionTransport != nil
+        let ending: ClientSubmission.Ending = channelLost ? .connectionLost : (http ? .transportClosing : .closed)
+        var retirements: [AsyncStream<Void>.Continuation] = []
         for transition in legacySubscriptions.transitions.values { transition.timer?.cancel() }
-        for send in subscriptionSends.values {
-            _ = send.submission.finish(channelLost ? .connectionLost : .closed)
-        }
+        for send in subscriptionSends.values { _ = send.submission.finish(ending) }
         for lease in legacySubscriptions.leases.values {
             lease.opening?.timer.cancel()
             if let opening = lease.opening {
                 let couldHaveSent = opening.delivery == .unknown || lease.awaiting.contains { key in
-                    guard case .transitioning(.subscribe, let id) = legacySubscriptions.resources[key]?.registration else { return false }
-                    return subscriptionSends[id]?.submission.delivery == .unknown
+                    guard case .transitioning(.subscribe, let id) = legacySubscriptions.resources[key]?.registration,
+                          let submission = subscriptionSends[id]?.submission else { return false }
+                    // All submissions have ended above, so payload demand can no longer race this check.
+                    return http ? submission.hasStartedPayload : submission.delivery == .unknown
                 }
                 let delivery: ClientDelivery = couldHaveSent ? .unknown : .notSent
                 opening.continuation.resume(throwing: channelLost
                     ? ClientError.connectionLost(delivery) : ClientError.closedDuringRequest(delivery))
             }
+            lease.background?.cancel()
             lease.events.finish(throwing: channelLost ? ClientError.connectionLost(.unknown) : nil)
-            lease.retired.finish()
+            retirements.append(lease.retired)
         }
-        for release in legacySubscriptions.releases.values { release.retired.finish() }
+        retirements.append(contentsOf: legacySubscriptions.releases.values.map(\.retired))
         legacySubscriptions = ClientLegacySubscriptions()
+        if http { return retirements }
+        for retirement in retirements { retirement.finish() }
+        return []
     }
 }

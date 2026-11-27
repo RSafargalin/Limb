@@ -55,19 +55,22 @@ public final class Server: Sendable {
         self.init(configuration: configuration)
     }
 
-    var snapshot: RegistrySnapshot { registry.withLock { $0 } }
+    package var snapshot: RegistrySnapshot { registry.withLock { $0 } }
 
     /// The snapshot a change replaces is handed back and released here, after unlocking: if it
     /// was the last reference, user closures are destroyed with it, and a `deinit` that touches
     /// the registry must not find it locked.
     private func mutate(_ change: ListKind, _ body: (inout RegistryContents) throws(RegistrationError) -> Void) throws(RegistrationError) {
         var failure: RegistrationError?
+        var visibleOverHTTP = true
         let replaced: RegistrySnapshot? = registry.withLock { current in
             var contents = current.contents
             do throws(RegistrationError) {
                 try body(&contents)
                 contents.modernListCapabilities.insert(change.capability)
-                defer { current = RegistrySnapshot(contents) }
+                let next = RegistrySnapshot(contents)
+                visibleOverHTTP = change != .tools || next.httpTools.count != current.httpTools.count
+                defer { current = next }
                 return current
             } catch {
                 failure = error
@@ -76,7 +79,7 @@ public final class Server: Sendable {
         }
         withExtendedLifetime(replaced) {}
         if let failure { throw failure }
-        broadcast(.listChanged(change))
+        broadcast(.listChanged(change), visibleOverHTTP: visibleOverHTTP)
     }
 
     // MARK: Tools
@@ -91,23 +94,27 @@ public final class Server: Sendable {
         guard definition.inputSchema["type"] == "object" else {
             throw RegistrationError(reason: "tool \"\(definition.name)\": inputSchema must have \"type\": \"object\"")
         }
-        let input: JSONSchema
+        let input: (schema: JSONSchema, sites: [JSONSchema.AnnotationSite]?)
         var output: JSONSchema?
         do {
-            input = try JSONSchema(.object(definition.inputSchema), registeredSchemas: configuration.schemaResources)
+            input = try JSONSchema.compiling(
+                .object(definition.inputSchema), registeredSchemas: configuration.schemaResources, collectingAnnotation: HTTPToolHeader.annotation)
             if let outputSchema = definition.outputSchema {
                 output = try JSONSchema(.object(outputSchema), registeredSchemas: configuration.schemaResources)
             }
         } catch {
             throw RegistrationError(reason: "tool \"\(definition.name)\": \(error)")
         }
-        let entry = ToolEntry(definition: definition, input: input, output: output, handler: handler)
+        let entry = ToolEntry(
+            definition: definition, input: input.schema, output: output, handler: handler,
+            httpHeaders: HTTPToolHeader.mappings(at: input.sites))
         try mutate(.tools) { contents throws(RegistrationError) in
             guard contents.toolIndex[ExactString(definition.name)] == nil else {
                 throw RegistrationError(reason: "a tool named \"\(definition.name)\" is already registered")
             }
             contents.toolIndex[ExactString(definition.name)] = contents.tools.count
             contents.tools.append(entry)
+            if entry.httpHeaders != nil { contents.hadHTTPTools = true }
         }
     }
 
@@ -129,14 +136,17 @@ public final class Server: Sendable {
     /// Applies a removal and announces it — but only if something was there to remove.
     private func remove(_ change: ListKind, _ body: (inout RegistryContents) -> Bool) {
         // Released after unlocking, as in `mutate`.
+        var visibleOverHTTP = true
         let replaced: RegistrySnapshot? = registry.withLock { current in
             var contents = current.contents
             guard body(&contents) else { return nil }
-            defer { current = RegistrySnapshot(contents) }
+            let next = RegistrySnapshot(contents)
+            visibleOverHTTP = change != .tools || next.httpTools.count != current.httpTools.count
+            defer { current = next }
             return current
         }
         guard replaced != nil else { return }
-        broadcast(.listChanged(change))
+        broadcast(.listChanged(change), visibleOverHTTP: visibleOverHTTP)
     }
 
     static func isValidToolName(_ name: String) -> Bool {
@@ -265,17 +275,46 @@ public final class Server: Sendable {
         return connection
     }
 
-    func forget(_ connection: Connection) {
+    package func connectHTTP(to sink: any HTTPFrameSink, receivesEvents: Bool) -> Connection {
+        let connection = Connection(server: self, sink: sink, authenticatedPrincipal: nil)
+        if receivesEvents { connections.withLock { $0.insert(connection) } }
+        return connection
+    }
+
+    package func connectLegacyHTTP(
+        enablePostSSE: Bool = false, backgroundEvents: (@Sendable ([UInt8]) -> Bool)? = nil
+    ) -> Connection {
+        let delivery: (@Sendable ([UInt8], LegacyBackgroundOrigin?) -> Bool)? = backgroundEvents.map { callback in
+            { @Sendable frame, _ in callback(frame) }
+        }
+        return connectLegacyHTTP(enablePostSSE: enablePostSSE, authorizedBackgroundEvents: delivery)
+    }
+
+    package func connectLegacyHTTP(
+        enablePostSSE: Bool, authorizedBackgroundEvents backgroundEvents: (@Sendable ([UInt8], LegacyBackgroundOrigin?) -> Bool)?
+    ) -> Connection {
+        let connection = Connection(
+            server: self, sink: LegacyHTTPEventSink(), authenticatedPrincipal: nil,
+            legacyHTTP: true, legacyPostSSE: enablePostSSE, legacyBackgroundEvents: backgroundEvents)
+        if backgroundEvents != nil { connections.withLock { $0.insert(connection) } }
+        return connection
+    }
+
+    func forgetBroadcasts(_ connection: Connection) {
         _ = connections.withLock { $0.entries.removeValue(forKey: ObjectIdentifier(connection)) }
+    }
+
+    func forget(_ connection: Connection) {
+        forgetBroadcasts(connection)
         gateForget(owner: ObjectIdentifier(connection))
     }
 
-    private func broadcast(_ event: ServerEvent) {
+    private func broadcast(_ event: ServerEvent, visibleOverHTTP: Bool = true) {
         let live = connections.withLock { table in
             table.prune()
             return table.entries.values.compactMap(\.connection)
         }
-        for connection in live { connection.deliver(event) }
+        for connection in live { connection.deliver(event, visibleOverHTTP: visibleOverHTTP) }
     }
 
     // MARK: Admission
@@ -579,6 +618,7 @@ struct ToolEntry: Sendable {
     let input: JSONSchema
     let output: JSONSchema?
     let handler: ToolHandler
+    let httpHeaders: [HTTPToolHeader]?
 }
 
 struct ResourceEntry: Sendable {
@@ -604,6 +644,7 @@ struct PromptEntry: Sendable {
 struct RegistryContents: Sendable {
     /// A modern client can refresh a list after its last entry was removed.
     var modernListCapabilities: Set<ServerCapability> = []
+    var hadHTTPTools = false
     var tools: [ToolEntry] = []
     var toolIndex: [ExactString: Int] = [:]
     var resources: [ResourceEntry] = []
@@ -623,15 +664,24 @@ struct RegistryContents: Sendable {
 /// An immutable view of the registry. Requests read one snapshot from start to finish, so a
 /// registration in the middle of a request cannot produce a mixed view; listings are encoded
 /// once per revision and reused until the registry changes.
-final class RegistrySnapshot: Sendable {
+package final class RegistrySnapshot: Sendable {
     let contents: RegistryContents
     let legacyCapabilities: Set<ServerCapability>
     let modernCapabilities: Set<ServerCapability>
-    /// Encoded list results, indexed by `ListKind` then by revision profile.
-    private let encodedLists = Mutex<[[UInt8]?]>(Array(repeating: nil, count: ListKind.allCases.count * 4))
+    let httpTools: [ToolEntry]
+    let httpCapabilities: Set<ServerCapability>
+    /// Encoded list results, indexed by `ListKind` then by revision profile, with a last
+    /// slot for the HTTP tools projection.
+    private static let httpToolsSlot = ListKind.allCases.count * 4
+    private let encodedLists = Mutex<[[UInt8]?]>(Array(repeating: nil, count: httpToolsSlot + 1))
 
     init(_ contents: RegistryContents = RegistryContents()) {
         self.contents = contents
+        if contents.tools.contains(where: { $0.httpHeaders == nil }) {
+            httpTools = contents.tools.filter { $0.httpHeaders != nil }
+        } else {
+            httpTools = contents.tools
+        }
         var capabilities: Set<ServerCapability> = []
         if !contents.tools.isEmpty { capabilities.insert(.tools) }
         if !contents.resources.isEmpty || !contents.templates.isEmpty { capabilities.insert(.resources) }
@@ -641,6 +691,13 @@ final class RegistrySnapshot: Sendable {
         }
         legacyCapabilities = capabilities
         modernCapabilities = capabilities.union(contents.modernListCapabilities)
+        var reachable = modernCapabilities
+        if !contents.hadHTTPTools { reachable.remove(.tools) }
+        httpCapabilities = reachable
+    }
+
+    package func httpToolHeaders(named name: String) -> [HTTPToolHeader]? {
+        tool(named: name)?.httpHeaders
     }
 
     func tool(named name: String) -> ToolEntry? { contents.toolIndex[ExactString(name)].map { contents.tools[$0] } }
@@ -657,11 +714,21 @@ final class RegistrySnapshot: Sendable {
     }
 
     /// The encoded, unpaginated result for a list, built on first use.
-    func encodedList(_ kind: ListKind, profile: RevisionProfile, build: () -> [UInt8]) -> [UInt8] {
-        let slot = kind.rawValue * 4 + profile.index
+    func encodedList(
+        _ kind: ListKind, profile: RevisionProfile, httpTools: Bool = false, build: () -> [UInt8]
+    ) -> [UInt8] {
+        let slot = httpTools ? Self.httpToolsSlot : kind.rawValue * 4 + profile.index
         if let cached = encodedLists.withLock({ $0[slot] }) { return cached }
         let encoded = build()
         encodedLists.withLock { $0[slot] = encoded }
         return encoded
     }
+}
+
+
+/// Legacy HTTP uses its exchange responder and dedicated background delivery.
+private struct LegacyHTTPEventSink: FrameSink {
+    func enqueue(_ frame: [UInt8], key: RequestID?, urgent: Bool, replacesProgress: Bool) -> Bool { false }
+    func waitForCapacity() async {}
+    func discard(key: RequestID) {}
 }

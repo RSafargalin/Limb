@@ -10,6 +10,7 @@ import Synchronization
 public final class RequestContext: Sendable {
     public let requestID: RequestID
     public let method: String
+    public let access: RequestAccessContext?
     /// The revision this request is served under.
     public let profile: RevisionProfile
     /// The client's self-reported identity. Display data only: never use it for decisions.
@@ -31,6 +32,7 @@ public final class RequestContext: Sendable {
     ) {
         self.requestID = requestID
         self.method = method
+        self.access = peer.access
         profile = peer.profile
         clientInfo = peer.clientInfo
         clientCapabilities = peer.capabilities
@@ -40,11 +42,14 @@ public final class RequestContext: Sendable {
         logLevel = peer.logLevel
         legacySession = peer.legacySession
         self.inputState = inputState
-        // A progress token is a string or an integer; anything else is ignored.
+        progressToken = Self.progressToken(in: meta)
+    }
+
+    package static func progressToken(in meta: JSONObject) -> JSONValue? {
         switch meta[MetaKey.progressToken] {
-        case .string(let token): progressToken = .string(token)
-        case .number(let token) where token.isInteger: progressToken = .number(token)
-        default: progressToken = nil
+        case .string(let token): .string(token)
+        case .number(let token) where token.isInteger: .number(token)
+        default: nil
         }
     }
 
@@ -203,7 +208,7 @@ public final class RequestContext: Sendable {
     /// has no such notification or the connection is closed.
     @discardableResult
     public func notifyElicitationComplete(_ elicitationID: String) -> Bool {
-        connection.notifyElicitationComplete(elicitationID)
+        connection.notifyElicitationComplete(elicitationID, caller: (requestID, serial))
     }
 
     /// Asks the client's model for a completion. Deprecated as of `2026-07-28`.
@@ -409,4 +414,5 @@ struct Peer: Sendable {
     let logLevel: LoggingLevel?
     var negotiatedServerCapabilities: Set<ServerCapability> = []
     var legacySession: LegacySessionIdentity? = nil
+    var access: RequestAccessContext? = nil
 }
