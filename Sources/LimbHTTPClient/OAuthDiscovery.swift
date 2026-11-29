@@ -158,10 +158,11 @@ struct OAuthDiscovery: Sendable {
             }
         }
         let provenance = OAuthDiscoveryProvenance.authorityMetadata(expectedIdentifier: issuer)
+        let protocolVersion = profile == .r2025_03_26 ? profile.rawValue : nil
         for location in locations {
             guard let object = try await http.metadata(
                 location, provenance: provenance, purpose: .authorizationServerMetadata,
-                expectedAuthority: issuer, selector: selector, flow: flow)
+                expectedAuthority: issuer, protocolVersion: protocolVersion, selector: selector, flow: flow)
             else { continue }
 
             guard let declaredIssuer = object["issuer"]?.stringValue, issuer.utf8.elementsEqual(declaredIssuer.utf8),

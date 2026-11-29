@@ -14,28 +14,50 @@ import Crypto
 
 private enum OAuthDiscoveryCase: Sendable {
     case modern
+    case modernTrailingSlash
+    case modernRootSlash
     case marchMetadata
+    case marchMetadataRedirect
     case marchDefaults
     case june
     case juneMissingChallenge
     case november
     case novemberPathWithoutScopes
+    case novemberTrailingSlash
 
     var profile: OAuthProfile {
         switch self {
-        case .modern: .r2026_07_28
-        case .marchMetadata, .marchDefaults: .r2025_03_26
+        case .modern, .modernTrailingSlash, .modernRootSlash: .r2026_07_28
+        case .marchMetadata, .marchMetadataRedirect, .marchDefaults: .r2025_03_26
         case .june, .juneMissingChallenge: .r2025_06_18
-        case .november, .novemberPathWithoutScopes: .r2025_11_25
+        case .november, .novemberPathWithoutScopes, .novemberTrailingSlash: .r2025_11_25
         }
     }
 
     var legacy: ProtocolVersion? {
         switch self {
-        case .modern: nil
-        case .marchMetadata, .marchDefaults: .v2025_03_26
+        case .modern, .modernTrailingSlash, .modernRootSlash: nil
+        case .marchMetadata, .marchMetadataRedirect, .marchDefaults: .v2025_03_26
         case .june, .juneMissingChallenge: .v2025_06_18
-        case .november, .novemberPathWithoutScopes: .v2025_11_25
+        case .november, .novemberPathWithoutScopes, .novemberTrailingSlash: .v2025_11_25
+        }
+    }
+
+    var endpointTarget: String {
+        switch self {
+        case .modernTrailingSlash: "/mcp/?tenant=blue%2Fgreen"
+        case .modernRootSlash: "/?tenant=blue%2Fgreen"
+        case .novemberTrailingSlash: "/mcp/"
+        default: "/mcp"
+        }
+    }
+
+    var trailingSlashMetadataTarget: String? {
+        switch self {
+        case .modernTrailingSlash: "/.well-known/oauth-protected-resource/mcp/?tenant=blue%2Fgreen"
+        case .modernRootSlash: "/.well-known/oauth-protected-resource?tenant=blue%2Fgreen"
+        case .novemberTrailingSlash: "/.well-known/oauth-protected-resource/mcp/"
+        default: nil
         }
     }
 }
@@ -47,7 +69,7 @@ private enum OAuthCallbackCase: String, CaseIterable, Sendable {
 
 private enum OAuthMetadataFault: String, CaseIterable, Sendable {
     case none, wrongResource, wrongIssuer, denyPRM, denyAS, denyRoot, denyRedirectHop, unavailablePRM
-    case denyBrowser, denyToken
+    case denyBrowser, denyToken, unavailableAS
 }
 
 private enum OAuthTokenReply: Sendable {
@@ -321,7 +343,7 @@ private final class OAuthFixture: Sendable {
     func route(_ request: OAuthWireRequest) async -> RawReply {
         let (origin, host) = state.withLock { ($0.origin, $0.host) }
         guard let host else { return .fixed(status: 500) }
-        if request.target == "/mcp" {
+        if request.target == discovery.endpointTarget {
             return mcp(request, origin: origin)
         }
         if request.method == "GET" {
@@ -399,6 +421,16 @@ private final class OAuthFixture: Sendable {
     }
 
     private func metadata(_ path: String, origin: String) -> RawReply {
+        if let expected = discovery.trailingSlashMetadataTarget,
+           path.hasPrefix("/.well-known/oauth-protected-resource")
+        {
+            guard path == expected else { return .fixed(status: 404) }
+            let prm: JSONValue = [
+                "resource": .string(origin + discovery.endpointTarget),
+                "authorization_servers": [.string(origin + "/issuer-a")],
+            ]
+            return .fixed(prm.description)
+        }
         switch path {
         case "/metadata/prm" where fault == .denyRedirectHop:
             return .fixed(status: 302, fields: ["Location: \(origin)/metadata/redirect-allowed"])
@@ -429,8 +461,14 @@ private final class OAuthFixture: Sendable {
             return .fixed(prm.description)
         case "/.well-known/oauth-authorization-server":
             if case .marchDefaults = discovery { return .fixed(status: 404) }
+            if case .marchMetadataRedirect = discovery {
+                return .fixed(status: 302, fields: ["Location: \(origin)/metadata/march-as"])
+            }
+            fallthrough
+        case "/metadata/march-as":
             return authorityMetadata(issuer: origin, authorization: origin + "/authorize-meta", token: origin + "/token")
         case "/.well-known/oauth-authorization-server/issuer-a":
+            if fault == .unavailableAS { return .fixed(status: 503) }
             if case .november = discovery { return .fixed(status: 404) }
             let issuer = fault == .wrongIssuer ? origin + "/issuer-a/" : origin + "/issuer-a"
             return authorityMetadata(issuer: issuer, authorization: origin + "/authorize-a", token: origin + "/tokens/a")
@@ -544,19 +582,19 @@ private func withOAuthFixture(
     do {
         let port = try #require(listener.localAddress?.port)
         let origin = "http://127.0.0.1:\(port)"
-        let endpoint = origin + "/mcp"
-        let resource = origin + "/resource/%7Efixture"
+        let endpoint = origin + discovery.endpointTarget
+        let resource = discovery.trailingSlashMetadataTarget == nil ? origin + "/resource/%7Efixture" : endpoint
         let selected: OAuthAuthority
         switch discovery {
         case .modern: selected = .issuer(origin + "/issuer-b")
-        case .marchMetadata: selected = .issuer(origin)
+        case .marchMetadata, .marchMetadataRedirect: selected = .issuer(origin)
         case .marchDefaults: selected = .legacyOrigin(origin)
         default: selected = .issuer(origin + "/issuer-a")
         }
         let host = OAuthFixtureHost(
             origin: origin, resource: resource, endpoint: endpoint, authority: selected,
             profile: discovery.profile, callback: callback, fault: fault,
-            expectedCandidates: discovery.legacy == nil ? 2 : 1
+            expectedCandidates: discovery == .modern ? 2 : 1
         )
         fixture.configure(origin: origin, host: host)
         let settings = try OAuthProviderSettings(
@@ -649,6 +687,71 @@ private extension OAuthWirePeer {
 
 @Suite(.timeLimit(.minutes(1)))
 struct BuiltinOAuthWireContractTests {
+    @Test(arguments: [OAuthDiscoveryCase.novemberTrailingSlash, .modernTrailingSlash, .modernRootSlash])
+    fileprivate func pathDerivedMetadataPreservesExactResource(_ discovery: OAuthDiscoveryCase) async throws {
+        try await withOAuthFixture(discovery) { fixture, peer, host, session in
+            let failure = try await session.challenge()
+            #expect(failure.challenges.first?.parameters["resource_metadata"] == nil)
+            let metadataPath = try #require(discovery.trailingSlashMetadataTarget)
+            defer {
+                #expect(peer.metadataPaths == [metadataPath, "/.well-known/oauth-authorization-server/issuer-a"])
+            }
+            _ = try await session.recover(with: failure)
+            #expect(peer.tokenRequests.map(\.target) == ["/tokens/a"])
+            fixture.requireChallenge(false)
+            try await session.connect()
+            let mcp = peer.requests.filter { $0.target == discovery.endpointTarget }
+            #expect(mcp.first?.headers["authorization"] == nil)
+            #expect(mcp.last?.headers["authorization"] == "Bearer access-a")
+            #expect(await host.browserURLs.count == 1)
+        }
+    }
+
+    @Test(arguments: [OAuthDiscoveryCase.marchMetadata, .marchMetadataRedirect])
+    fileprivate func marchAuthorizationMetadataRequestAdvertisesPinnedProtocolVersion(
+        _ discovery: OAuthDiscoveryCase
+    ) async throws {
+        try await withOAuthFixture(discovery) { fixture, peer, host, session in
+            let failure = try await session.challenge()
+            _ = try await session.recover(with: failure)
+            let metadata = peer.requests.filter { $0.method == "GET" }
+            var expectedPaths = ["/.well-known/oauth-authorization-server"]
+            if discovery == .marchMetadataRedirect { expectedPaths.append("/metadata/march-as") }
+            #expect(metadata.map(\.target) == expectedPaths)
+            #expect(metadata.allSatisfy { $0.headers["mcp-protocol-version"] == "2025-03-26" })
+            #expect(await host.browserURLs.map(\.path) == ["/authorize-meta"])
+            #expect(peer.tokenRequests.map(\.target) == ["/token"])
+            fixture.requireChallenge(false)
+            try await session.connect()
+            #expect(peer.mcpRequests.map { $0.headers["authorization"] } == [nil, "Bearer access-a", "Bearer access-a"])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func oidcFallbackRequiresAbsentAuthorizationMetadata(_ temporarilyUnavailable: Bool) async throws {
+        let fault: OAuthMetadataFault = temporarilyUnavailable ? .unavailableAS : .none
+        try await withOAuthFixture(.november, fault: fault) { _, peer, host, session in
+            let failure = try await session.challenge()
+            let initialPaths = [
+                "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource",
+                "/.well-known/oauth-authorization-server/issuer-a",
+            ]
+            if temporarilyUnavailable {
+                await #expect(throws: (any Error).self) { try await session.recover(with: failure) }
+                #expect(peer.metadataPaths == initialPaths)
+                #expect(await host.browserURLs.isEmpty)
+                #expect(peer.tokenRequests.isEmpty)
+            } else {
+                _ = try await session.recover(with: failure)
+                #expect(peer.metadataPaths == initialPaths + [
+                    "/.well-known/openid-configuration/issuer-a", "/issuer-a/.well-known/openid-configuration",
+                ])
+                #expect(await host.browserURLs.map(\.path) == ["/authorize-a"])
+                #expect(peer.tokenRequests.map(\.target) == ["/tokens/a"])
+            }
+        }
+    }
+
     @Test
     func modernRecoveryIsExplicitAndUsesSelectedIssuerAndExactResource() async throws {
         try await withOAuthFixture(consent: [.grant(access: "access-a", refresh: "refresh-a", scope: "tools.read")]) {

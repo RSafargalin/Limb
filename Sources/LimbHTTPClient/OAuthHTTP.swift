@@ -38,7 +38,8 @@ struct OAuthHTTP: Sendable {
 
     func metadata(
         _ initial: String, provenance: OAuthDiscoveryProvenance, purpose: OAuthEndpointPurpose,
-        expectedAuthority: String?, selector: any OAuthAuthoritySelector, flow: OAuthFlowAdmission
+        expectedAuthority: String?, protocolVersion: String? = nil,
+        selector: any OAuthAuthoritySelector, flow: OAuthFlowAdmission
     ) async throws -> JSONObject? {
         guard var location = OAuthNetworkURL(initial) else { throw OAuthError.invalidMetadata }
         var visited: Set<ExactString> = []
@@ -59,6 +60,9 @@ struct OAuthHTTP: Sendable {
 
             var request = HTTPClientRequest(url: location.url.absoluteString)
             request.headers.add(name: "Accept", value: "application/json")
+            if let protocolVersion {
+                request.headers.add(name: "MCP-Protocol-Version", value: protocolVersion)
+            }
             let deadline = try OAuthTime.transportDeadline(until: flow.deadline)
             try await flow.admit(purpose)
             let response = try await execute(request, deadline: deadline, tokenRequest: false)
