@@ -7,6 +7,18 @@ import LimbHTTPServer
     static func main() async throws {
         guard CommandLine.arguments.count == 2 else { fatalError("LimbHTTPServerConformance <revision>") }
         let version = ProtocolVersion(rawValue: CommandLine.arguments[1])
+        let requestedPort: UInt16
+        if let value = ProcessInfo.processInfo.environment["LIMB_CONFORMANCE_PORT"] {
+            guard value.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let port = UInt16(value), port != 0 else {
+                FileHandle.standardError.write(Data("LIMB_CONFORMANCE_PORT must be a decimal port from 1 to 65535.\n".utf8))
+                exit(1)
+            }
+            requestedPort = port
+        } else {
+            requestedPort = 0
+        }
+
         var config = ServerConfiguration(info: .init(name: "LimbHTTPServerConformance", version: "1"))
         config.supportedVersions = [version]
         config.budgets = .network
@@ -76,8 +88,13 @@ import LimbHTTPServer
         try registerConformanceFeatures(on: server)
 
         // Legacy progress, logging and reverse requests travel on the POST SSE stream.
-        let listener = try HTTPServer(server: server, configuration: .init(enableLegacyPostSSE: true))
-        let port = try await listener.start()
+        var httpConfig = HTTPServerConfiguration(enableLegacyPostSSE: true)
+        httpConfig.enableLegacyBackgroundSSE = version == .v2025_06_18 || version == .v2025_11_25
+        if requestedPort != 0 {
+            httpConfig.allowedOrigins = ["http://127.0.0.1:\(requestedPort)"]
+        }
+        let listener = try HTTPServer(server: server, configuration: httpConfig)
+        let port = try await listener.start(port: requestedPort)
         FileHandle.standardOutput.write(Data("http://127.0.0.1:\(port)/mcp\n".utf8))
         while readLine() != nil {}
         await listener.stop()
