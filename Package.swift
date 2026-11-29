@@ -152,7 +152,15 @@ let package = Package(
                 .product(name: "NIOHTTP1", package: "swift-nio"),
             ],
             swiftSettings: testSettings),
-        .testTarget(name: "LimbHTTPServerTests", dependencies: ["LimbHTTPServer", "LimbCore", "LimbServer"], swiftSettings: testSettings),
+        .testTarget(
+            name: "LimbHTTPServerTests",
+            dependencies: [
+                "LimbHTTPServer", "LimbCore", "LimbServer",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+            ],
+            swiftSettings: testSettings),
         .testTarget(
             name: "LimbStdioTests",
             dependencies: [

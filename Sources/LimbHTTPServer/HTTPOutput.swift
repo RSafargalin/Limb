@@ -11,6 +11,7 @@ final class HTTPOutput: HTTPFrameSink, LegacyHTTPResponder, Sendable {
         case reply(HTTPReply)
         case head
         case event(Event)
+        case terminalStream(Event)
         case replayFrame(ByteBuffer, OutputOrigin?)
         case end
     }
@@ -759,6 +760,7 @@ final class HTTPOutput: HTTPFrameSink, LegacyHTTPResponder, Sendable {
             }
             if !state.headClaimed,
                 state.background != nil || state.legacy?.usesEvents == true || state.nextEvent < state.events.count {
+                if let event = terminalStreamEvent(state) { return .terminalStream(event) }
                 return .head
             }
             if state.nextEvent < state.events.count {
@@ -780,6 +782,31 @@ final class HTTPOutput: HTTPFrameSink, LegacyHTTPResponder, Sendable {
             if state.finalQueued { return .end }
             state.wakePending = false
             return nil
+        }
+    }
+
+    /// A complete modern response with no earlier event or per-event authorization.
+    private func terminalStreamEvent(_ state: State) -> Event? {
+        guard state.connection != nil, state.usesEvents, !state.isSubscription,
+            state.legacy == nil, state.background == nil, state.replay == nil, state.authorization == nil,
+            !state.inputClosed, !state.headClaimed, state.finalQueued, state.reply == nil,
+            state.nextEvent == 0, state.events.count == 1, let event = state.events[0],
+            !event.isProgress, !event.isAcknowledgment
+        else { return nil }
+        return event
+    }
+
+    /// The terminal event becomes the in-flight body and stays charged until that part settles.
+    func claimTerminalStream(before deadline: NIODeadline) -> Bool {
+        state.withLock { state in
+            guard state.onChange != nil, !state.failed, NIODeadline.now() < deadline,
+                let event = terminalStreamEvent(state)
+            else { return false }
+            state.headClaimed = true
+            state.events.removeAll(keepingCapacity: true)
+            state.queuedBytes -= event.envelopeBytes
+            state.writingBytes = event.envelopeBytes
+            return true
         }
     }
 

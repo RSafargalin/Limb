@@ -180,6 +180,16 @@ final class HTTPExchangeHandler: ChannelInboundHandler {
     private var acknowledged = false
     private var finishingSubscription = false
     private var writing = false
+    private struct TerminalWrite {
+        enum Part: Int {
+            case head = 1, body = 2, end = 4
+        }
+        var next = Part.head
+        var completed = 0
+        var deadline: NIODeadline
+        var submitting = true
+    }
+    private var terminalWrite: TerminalWrite?
 
     init(
         server: Server, configuration: HTTPServerConfiguration, resources: HTTPResources,
@@ -269,6 +279,7 @@ final class HTTPExchangeHandler: ChannelInboundHandler {
         stage = .closed
         writeTimer?.cancel()
         writeTimer = nil
+        terminalWrite = nil
         endActiveRequest()
     }
 
@@ -695,20 +706,14 @@ final class HTTPExchangeHandler: ChannelInboundHandler {
         case .reply(let reply):
             respond(reply, context)
         case .head:
-            var head = HTTPResponseHead(version: .http1_1, status: .ok)
-            head.headers.add(name: "connection", value: "close")
-            head.headers.add(name: "content-type", value: "text/event-stream")
-            head.headers.add(name: "transfer-encoding", value: "chunked")
-            head.headers.add(name: "x-accel-buffering", value: "no")
-            writeStreamPart(.head(head), output: output, context: context)
+            writeStreamPart(.head(streamHead()), output: output, context: context)
+        case .terminalStream(let event):
+            writeTerminalStream(event, output: output, context: context)
         case .event(let event):
             authorizeDelivery(event.origin, output: output, context) { handler, context in
-                var buffer = context.channel.allocator.buffer(capacity: event.envelopeBytes)
-                buffer.writeStaticString("data: ")
-                buffer.writeBytes(event.frame)
-                buffer.writeStaticString("\n\n")
                 handler.writeStreamPart(
-                    .body(.byteBuffer(buffer)), output: output, context: context, acknowledges: event.isAcknowledgment)
+                    handler.streamBody(event, context), output: output, context: context,
+                    acknowledges: event.isAcknowledgment)
             }
         case .replayFrame(let buffer, let origin):
             authorizeDelivery(origin, output: output, context) { handler, context in
@@ -719,6 +724,113 @@ final class HTTPExchangeHandler: ChannelInboundHandler {
         case nil:
             if output.hasFailed { abort(context) }
         }
+    }
+
+    private func streamHead() -> HTTPResponseHead {
+        var head = HTTPResponseHead(version: .http1_1, status: .ok)
+        head.headers.add(name: "connection", value: "close")
+        head.headers.add(name: "content-type", value: "text/event-stream")
+        head.headers.add(name: "transfer-encoding", value: "chunked")
+        head.headers.add(name: "x-accel-buffering", value: "no")
+        return head
+    }
+
+    private func streamBody(_ event: HTTPOutput.Event, _ context: ChannelHandlerContext) -> HTTPServerResponsePart {
+        var buffer = context.channel.allocator.buffer(capacity: event.envelopeBytes)
+        buffer.writeStaticString("data: ")
+        buffer.writeBytes(event.frame)
+        buffer.writeStaticString("\n\n")
+        return .body(.byteBuffer(buffer))
+    }
+
+    private func writeTerminalStream(_ event: HTTPOutput.Event, output: HTTPOutput, context: ChannelHandlerContext) {
+        let head = streamHead()
+        let body = streamBody(event, context)
+        guard canWrite(output, context) else { return }
+        let deadline = terminalPartDeadline(from: .now())
+        guard output.claimTerminalStream(before: deadline) else {
+            if canWrite(output, context) { abort(context, socketLost: true) }
+            return
+        }
+        stage = .streaming
+        writing = true
+        terminalWrite = TerminalWrite(deadline: deadline)
+        let isolated = NIOLoopBound((self, context), eventLoop: context.eventLoop)
+
+        func submit(_ part: HTTPServerResponsePart, as kind: TerminalWrite.Part) -> Bool {
+            guard let terminalWrite else { return false }
+            guard NIODeadline.now() < terminalWrite.deadline else {
+                abort(context, socketLost: true)
+                return false
+            }
+            let promise = context.eventLoop.makePromise(of: Void.self)
+            promise.futureResult.whenComplete { result in
+                let (handler, context) = isolated.value
+                if kind == .body { output.eventSettled() }
+                handler.terminalPartWritten(kind, result, output: output, context: context)
+            }
+            let wrapped = wrapOutboundOut(part)
+            if kind == .end {
+                context.writeAndFlush(wrapped, promise: promise)
+            } else {
+                context.write(wrapped, promise: promise)
+            }
+            return true
+        }
+
+        guard submit(.head(head), as: .head), submit(body, as: .body) else {
+            // No body promise owns its charge when submission stops before the body.
+            output.eventSettled()
+            return
+        }
+        _ = submit(.end(nil), as: .end)
+        // Synchronous promise callbacks can complete the batch during the flush.
+        // The event loop cannot run a scheduled timeout during this submission.
+        if let pending = terminalWrite {
+            terminalWrite?.submitting = false
+            armTerminalWriteTimer(pending.deadline, context)
+        }
+    }
+
+    private func terminalPartDeadline(from now: NIODeadline) -> NIODeadline {
+        min(requestDeadline, now + configuration.limits.responseWriteTimeout.nioTime)
+    }
+
+    private func armTerminalWriteTimer(_ deadline: NIODeadline, _ context: ChannelHandlerContext) {
+        writeTimer?.cancel()
+        let isolated = NIOLoopBound((self, context), eventLoop: context.eventLoop)
+        writeTimer = context.eventLoop.scheduleTask(deadline: deadline) {
+            let (handler, context) = isolated.value
+            guard let pending = handler.terminalWrite, pending.deadline == deadline else { return }
+            handler.abort(context, socketLost: true)
+        }
+    }
+
+    private func terminalPartWritten(
+        _ part: TerminalWrite.Part, _ result: Result<Void, any Error>, output: HTTPOutput, context: ChannelHandlerContext
+    ) {
+        guard self.output === output, var pending = terminalWrite else { return }
+        let now = NIODeadline.now()
+        guard case .success = result, now < pending.deadline else {
+            return abort(context, socketLost: true)
+        }
+        pending.completed |= part.rawValue
+        guard pending.completed & pending.next.rawValue != 0 else {
+            // An aggregate encoder promise may notify later than the promise for END.
+            terminalWrite = pending
+            return
+        }
+        while pending.completed & pending.next.rawValue != 0 {
+            switch pending.next {
+            case .head: pending.next = .body
+            case .body: pending.next = .end
+            case .end: return abort(context)
+            }
+        }
+        // Only successful progress grants the next part its own write budget.
+        pending.deadline = terminalPartDeadline(from: now)
+        terminalWrite = pending
+        if !pending.submitting { armTerminalWriteTimer(pending.deadline, context) }
     }
 
     private func authorizeDelivery(
