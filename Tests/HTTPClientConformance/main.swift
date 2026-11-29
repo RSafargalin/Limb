@@ -237,9 +237,14 @@ default:
 }
 let useLegacy = expectedVersion != "2026-07-28"
 if scenario.hasPrefix("auth/") {
-    try await runOAuthConformance()
-    print("Completed \(scenario)")
-    exit(0)
+    do {
+        try await runOAuthConformance()
+        print("Completed \(scenario)")
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("OAuth conformance fixture failed\n".utf8))
+        exit(1)
+    }
 }
 let client = try await Client.connect(http: .init(url), options: .init(
     timeout: .seconds(5), inputHandlers: handler,

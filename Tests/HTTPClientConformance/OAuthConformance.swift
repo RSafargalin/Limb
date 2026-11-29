@@ -1,10 +1,10 @@
+import AsyncHTTPClient
 import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
 import LimbClient
 import LimbCore
 import LimbHTTPClient
+import NIOCore
+import NIOHTTP1
 
 private enum AdapterFailure: String, Error {
     case unsupportedScenario, unsupportedRevision, invalidRunnerInput
@@ -110,29 +110,30 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         guard deadline > .now, redirectURI == callback, issuerOrigin.matches(url),
               url.path == "/authorize"
         else { throw AdapterFailure.browserFailure }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.connectionProxyDictionary = [:]
-        configuration.timeoutIntervalForRequest = 5
-        configuration.timeoutIntervalForResource = 5
-        let session = URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (_, response) = try await session.data(from: url)
-        guard deadline > .now, let response = response as? HTTPURLResponse,
-              [301, 302, 303, 307, 308].contains(response.statusCode),
-              let location = response.value(forHTTPHeaderField: "Location"),
-              let target = URL(string: location, relativeTo: url)?.absoluteURL
-        else { throw AdapterFailure.browserFailure }
+        var configuration = HTTPClient.Configuration(redirectConfiguration: .disallow)
+        if issuerOrigin.host == "localhost" {
+            // Connect to loopback without changing the original URL or Host header.
+            configuration.dnsOverride = ["localhost": "127.0.0.1"]
+        }
+        let browser = HTTPClient(configuration: configuration)
+        let target: URL
+        do {
+            let request = HTTPClientRequest(url: url.absoluteString)
+            let response = try await browser.execute(request, timeout: .seconds(5))
+            let locations = response.headers["Location"]
+            guard deadline > .now, [301, 302, 303, 307, 308].contains(response.status.code),
+                  locations.count == 1, let location = locations.first,
+                  let redirect = URL(string: location, relativeTo: url)?.absoluteURL
+            else { throw AdapterFailure.browserFailure }
+            _ = try await response.body.collect(upTo: 64 * 1024)
+            target = redirect
+        } catch {
+            try? await browser.shutdown()
+            throw AdapterFailure.browserFailure
+        }
+        try await browser.shutdown()
         // OAuthBrowser returns the redirect for SDK validation without fetching it.
         return target
-    }
-}
-
-private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }
 
@@ -169,6 +170,10 @@ private enum OAuthConformanceAdapter {
               let issuerOrigin = FixtureOrigin(issuer),
               let callback = URL(string: "http://127.0.0.1:8765/callback")
         else { throw AdapterFailure.invalidRunnerInput }
+
+        #if LIMB_OAUTH_CONFORMANCE
+        OAuthConformanceOrigins.install(resource: endpoint, issuer: fixture.issuer)
+        #endif
 
         let registration = try OAuthRegistration(
             id: "conformance-registration", authority: .issuer(fixture.issuer),
@@ -250,7 +255,8 @@ private enum OAuthConformanceAdapter {
         guard names.contains("test-tool") else { throw AdapterFailure.unexpectedToolList }
         let expectedContent: Bool
         do {
-            expectedContent = try await client.callTool("test-tool").value.content == [.text("test")]
+            let result = try await client.callTool("test-tool").value
+            expectedContent = !result.isError && result.content == [.text("test")]
         } catch {
             throw AdapterFailure.toolCallFailure
         }

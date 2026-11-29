@@ -1,5 +1,33 @@
 import Foundation
 import struct LimbCore.ExactString
+#if LIMB_OAUTH_CONFORMANCE
+import Synchronization
+
+// The stock runner assigns the resource and issuer separate local ports.
+package enum OAuthConformanceOrigins {
+    private static let origins = Mutex<Set<ExactString>?>(nil)
+
+    package static func install(resource: String, issuer: String) {
+        let allowed = [resource, issuer].compactMap { value -> ExactString? in
+            guard let url = URL(string: value), url.scheme == "http", url.host == "localhost", let port = url.port,
+                  (1...65_535).contains(port), url.user == nil, url.password == nil else { return nil }
+            return ExactString("http://localhost:\(port)")
+        }
+        origins.withLock { origins in
+            precondition(origins == nil, "OAuth conformance origins are already installed")
+            origins = Set(allowed)
+        }
+    }
+
+    static func contains(_ origin: String) -> Bool {
+        origins.withLock { $0?.contains(ExactString(origin)) == true }
+    }
+
+    static var loopbackDNSOverride: [String: String] {
+        origins.withLock { $0?.isEmpty == false ? ["localhost": "127.0.0.1"] : [:] }
+    }
+}
+#endif
 
 enum OAuthLimits {
     static let uri = 8_192
@@ -41,9 +69,16 @@ struct OAuthNetworkURL: Sendable {
         let rawQuery = pathAndQuery.count == 2 ? String(pathAndQuery[1]) : nil
         guard !authority.isEmpty, !authority.contains("@"),
               rawPath == components.percentEncodedPath, rawQuery == components.percentEncodedQuery,
-              let bareHost = Self.host(host, for: authority), Self.validPort(url.port, in: authority),
-              scheme == "https" || (scheme == "http" && (Self.isNumericalLoopback(bareHost)
-                  || (allowsLocalhost && bareHost == "localhost"))) else { return nil }
+              let bareHost = Self.host(host, for: authority), Self.validPort(url.port, in: authority) else { return nil }
+        let origin = String(original[..<endOfAuthority])
+        let permitsLocalhost: Bool
+        #if LIMB_OAUTH_CONFORMANCE
+        permitsLocalhost = allowsLocalhost || OAuthConformanceOrigins.contains(origin)
+        #else
+        permitsLocalhost = allowsLocalhost
+        #endif
+        guard scheme == "https" || (scheme == "http" && (Self.isNumericalLoopback(bareHost)
+                  || (permitsLocalhost && bareHost == "localhost"))) else { return nil }
         let port = url.port ?? (scheme == "https" ? 443 : 80)
 
         // Match AHC 1.33's URL decomposition for the actual request URL.
@@ -51,7 +86,7 @@ struct OAuthNetworkURL: Sendable {
         let wireQuery = url.query.map { "?" + $0 } ?? ""
         self.original = original
         self.url = url
-        self.origin = String(original[..<endOfAuthority])
+        self.origin = origin
         self.path = rawPath
         self.query = rawQuery
         self.destination = OAuthTransportDestination(

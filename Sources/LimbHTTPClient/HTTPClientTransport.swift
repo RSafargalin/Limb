@@ -16,6 +16,9 @@ final class HTTPPool: Sendable {
     ) {
         var configuration = HTTPClient.Configuration(redirectConfiguration: .disallow)
         configuration.httpVersion = .http1Only
+        #if LIMB_OAUTH_CONFORMANCE
+        configuration.dnsOverride = OAuthConformanceOrigins.loopbackDNSOverride
+        #endif
         configuration.http1_1ConnectionDebugInitializer = http1ConnectionInitializer
         configuration.connectionPool.concurrentHTTP1ConnectionsPerHostSoftLimit = 2 * maxPending + (cleanupSlot ? 1 : 0)
         configuration.connectionPool.retryConnectionEstablishment = false

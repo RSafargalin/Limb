@@ -77,7 +77,12 @@ let package = Package(
             swiftSettings: settings),
         .executableTarget(
             name: "LimbHTTPClientConformance",
-            dependencies: ["LimbCore", "LimbClient", "LimbHTTPClient"],
+            dependencies: [
+                "LimbCore", "LimbClient", "LimbHTTPClient",
+                .product(name: "AsyncHTTPClient", package: "async-http-client"),
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+            ],
             path: "Tests/HTTPClientConformance", swiftSettings: settings),
         .target(name: "LimbStdioClient", dependencies: ["LimbCore", "LimbClient"], swiftSettings: settings),
         // @Tool and @Schema. A compiler plugin: built for the build machine, never linked into the app.
