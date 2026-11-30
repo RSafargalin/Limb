@@ -7,9 +7,11 @@ import Testing
 private let request = ClientRequestOptions(timeout: .seconds(3))
 private let completeCall: JSONValue = ["resultType": "complete", "content": [["type": "text", "text": "accepted"]]]
 
-private func catalog(_ tools: [JSONValue], cursor: JSONValue? = nil) -> JSONValue {
+private func catalog(
+    _ tools: [JSONValue], cursor: JSONValue? = nil, ttlMilliseconds: Int64 = 0, scope: String = "private"
+) -> JSONValue {
     var payload: JSONObject = [
-        "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
+        "resultType": "complete", "ttlMs": .number(JSONNumber(ttlMilliseconds)), "cacheScope": .string(scope),
         "tools": .array(tools), "fixture": "preserved",
     ]
     if let cursor { payload["nextCursor"] = cursor }
@@ -287,6 +289,246 @@ struct HTTPCatalogTests {
                 try await waitForPeer { !peer.openConnections.contains(blocked.connection) }
             }
             #expect(peer.posts.filter { $0.method == "tools/call" }.count == (refresh ? 1 : 0))
+        }
+    }
+}
+
+private func cachedTool(_ name: String = "cached", header: String = "Region") -> JSONValue {
+    tool(name, properties: ["place": ["type": "string", "x-mcp-header": .string(header)]])
+}
+
+extension HTTPCatalogTests {
+    @Test(arguments: [false, true])
+    func freshMappingReusesCatalogButEncodesEachCallAndKeepsListToolsIndependent(_ streamed: Bool) async throws {
+        try await withRawPeer(route: { post, count in
+            switch post.method {
+            case "server/discover": return .fixed(post.result(modernDiscovery))
+            case "tools/list":
+                let header = count == 1 ? "Region" : "Location"
+                let body = post.result(catalog([cachedTool("café", header: header)], ttlMilliseconds: 60_000,
+                                               scope: streamed ? "public" : "private"))
+                return streamed ? .stream("data: " + body + "\n\n", end: true) : .fixed(body)
+            default: return .fixed(post.result(completeCall))
+            }
+        }) { peer, url in
+            try await withClient(url) { client in
+                for place in ["west", " café "] {
+                    _ = try await client.callTool("café", arguments: ["place": .string(place)], options: request)
+                }
+                #expect(peer.posts.map(\.method) == ["server/discover", "tools/list", "tools/call", "tools/call"])
+                let calls = peer.posts.filter { $0.method == "tools/call" }
+                #expect(calls.map { $0.headers["mcp-param-region"] } == [
+                    "west", "=?base64?\(Data(" café ".utf8).base64EncodedString())?=",
+                ])
+                #expect(calls.allSatisfy { $0.headers["mcp-param-location"] == nil })
+                #expect(calls.map { $0.params["arguments"] } == [["place": "west"], ["place": " café "]])
+                let explicit = try await client.listTools(options: request)
+                #expect(explicit.raw["tools"] == [cachedTool("café", header: "Location")])
+            }
+            #expect(peer.posts.map(\.method) == ["server/discover", "tools/list", "tools/call", "tools/call", "tools/list"])
+        }
+    }
+
+    @Test(arguments: [Int64(-1), 0, 100])
+    func nonpositiveAndExpiredTTLRequireFreshMappings(_ ttl: Int64) async throws {
+        try await withRawPeer(route: { post, count in
+            switch post.method {
+            case "server/discover": return .fixed(post.result(modernDiscovery))
+            case "tools/list":
+                let header = count == 1 ? "Region" : "Location"
+                return .fixed(post.result(catalog([cachedTool(header: header)], ttlMilliseconds: ttl)))
+            default: return .fixed(post.result(completeCall))
+            }
+        }) { peer, url in
+            try await withClient(url) { client in
+                _ = try await client.callTool("cached", arguments: ["place": "west"], options: request)
+                if ttl > 0 { try await Task.sleep(for: .milliseconds(200)) }
+                _ = try await client.callTool("cached", arguments: ["place": "east"], options: request)
+            }
+            #expect(peer.posts.map(\.method) == ["server/discover", "tools/list", "tools/call", "tools/list", "tools/call"])
+            #expect(peer.posts.last?.headers["mcp-param-region"] == nil)
+            #expect(peer.posts.last?.headers["mcp-param-location"] == "east")
+        }
+    }
+
+    @Test(arguments: ["private", "public"])
+    func cacheIsLocalToEachClientEvenForPublicListings(_ scope: String) async throws {
+        try await withRawPeer(route: { post, _ in
+            switch post.method {
+            case "server/discover": return .fixed(post.result(modernDiscovery))
+            case "tools/list":
+                let header = post.headers["authorization"] == "Bearer one" ? "Region" : "Location"
+                return .fixed(post.result(catalog([cachedTool(header: header)], ttlMilliseconds: 60_000, scope: scope)))
+            default: return .fixed(post.result(completeCall))
+            }
+        }) { peer, url in
+            try await withClient(url, options: .init(bearerToken: "one")) { one in
+                _ = try await one.callTool("cached", arguments: ["place": "west"], options: request)
+                try await withClient(url, options: .init(bearerToken: "two")) { two in
+                    _ = try await two.callTool("cached", arguments: ["place": "east"], options: request)
+                    _ = try await one.callTool("cached", arguments: ["place": "north"], options: request)
+                }
+            }
+            let lists = peer.posts.filter { $0.method == "tools/list" }
+            let calls = peer.posts.filter { $0.method == "tools/call" }
+            #expect(lists.map { $0.headers["authorization"] } == ["Bearer one", "Bearer two"])
+            #expect(calls.map { $0.headers["mcp-param-region"] } == ["west", nil, "north"])
+            #expect(calls.map { $0.headers["mcp-param-location"] } == [nil, "east", nil])
+        }
+    }
+
+    @Test func laterPagePositiveTTLIsNotReusable() async throws {
+        try await withRawPeer(route: { post, count in
+            switch post.method {
+            case "server/discover": return .fixed(post.result(modernDiscovery))
+            case "tools/list":
+                let page = post.params["cursor"] == "later"
+                    ? catalog([cachedTool(header: count == 2 ? "Region" : "Location")], ttlMilliseconds: 60_000)
+                    : catalog([], cursor: "later", ttlMilliseconds: 60_000)
+                return .fixed(post.result(page))
+            default: return .fixed(post.result(completeCall))
+            }
+        }) { peer, url in
+            try await withClient(url) { client in
+                _ = try await client.callTool("cached", arguments: ["place": "west"], options: request)
+                _ = try await client.callTool("cached", arguments: ["place": "east"], options: request)
+            }
+            let lists = peer.posts.filter { $0.method == "tools/list" }
+            #expect(lists.map { $0.params["cursor"] } == [nil, "later", nil, "later"])
+            #expect(peer.posts.last?.headers["mcp-param-region"] == nil)
+            #expect(peer.posts.last?.headers["mcp-param-location"] == "east")
+        }
+    }
+}
+
+private struct CatalogAuthorizationProvider: HTTPAuthorizationProvider {
+    func initialCredential(for request: CredentialRequest) async throws -> BearerCredential? {
+        try BearerCredential("coordinated")
+    }
+
+    func recover(
+        _ context: AuthorizationRecoveryContext, action: AuthorizationAction, deadline: ContinuousClock.Instant
+    ) async throws -> AuthorizationCandidate {
+        throw HTTPFixtureError("Unexpected credential recovery")
+    }
+
+    func close() async {}
+}
+
+extension HTTPCatalogTests {
+    @Test func coordinatorReadsEvenFreshMappingsFromTheWire() async throws {
+        try await withRawPeer(route: { post, count in
+            switch post.method {
+            case "server/discover": return .fixed(post.result(modernDiscovery))
+            case "tools/list":
+                let header = count == 1 ? "Region" : "Location"
+                return .fixed(post.result(catalog([cachedTool(header: header)], ttlMilliseconds: 60_000)))
+            default: return .fixed(post.result(completeCall))
+            }
+        }) { peer, url in
+            let coordinator = try HTTPAuthorizationCoordinator(
+                binding: .init(endpoint: url.absoluteString, resourceIdentifier: url.absoluteString, profile: .r2026_07_28),
+                provider: CatalogAuthorizationProvider(), timeout: .seconds(3)
+            )
+            var options = HTTPClientOptions(timeout: .seconds(3))
+            options.authorizationCoordinator = coordinator
+            options.authorizationProfile = .r2026_07_28
+            try await withClient(url, options: options) { client in
+                _ = try await client.callTool("cached", arguments: ["place": "west"], options: request)
+                _ = try await client.callTool("cached", arguments: ["place": "east"], options: request)
+            }
+            let lists = peer.posts.filter { $0.method == "tools/list" }
+            #expect(lists.map { $0.headers["authorization"] } == ["Bearer coordinated", "Bearer coordinated"])
+            #expect(peer.posts.last?.headers["mcp-param-region"] == nil)
+            #expect(peer.posts.last?.headers["mcp-param-location"] == "east")
+        }
+    }
+
+    @Test func acceptedToolsChangeInvalidatesCachedAndInFlightMappings() async throws {
+        let subscriptionKey = "io.modelcontextprotocol/subscriptionId"
+        try await withRawPeer(route: { post, count in
+            switch post.method {
+            case "server/discover": return .fixed(post.result(modernDiscovery))
+            case "subscriptions/listen":
+                let ack: JSONValue = [
+                    "jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
+                    "params": ["_meta": [subscriptionKey: post.id], "notifications": ["toolsListChanged": true]],
+                ]
+                return .stream("data: \(ack)\n\n")
+            case "tools/list":
+                if count == 2 { return RawReply("") }
+                let header = count == 1 ? "Region" : "Location"
+                return .fixed(post.result(catalog([cachedTool(header: header), cachedTool("held", header: header)],
+                                                  ttlMilliseconds: 60_000)))
+            default: return .fixed(post.result(completeCall))
+            }
+        }) { peer, url in
+            try await withClient(url) { client in
+                let subscription = try await client.subscribe(filter: .init(toolsListChanged: true), timeout: .seconds(3))
+                let listen = try #require(peer.posts.last)
+                var iterator = subscription.makeAsyncIterator()
+                _ = try await client.callTool("cached", arguments: ["place": "west"], options: request)
+
+                async let held = client.callTool("held", arguments: ["place": "east"], options: request)
+                try await waitForPeer { peer.posts.filter { $0.method == "tools/list" }.count == 2 }
+                let blocked = try #require(peer.posts.last)
+                let notice: JSONValue = [
+                    "jsonrpc": "2.0", "method": "notifications/tools/list_changed",
+                    "params": ["_meta": [subscriptionKey: listen.id]],
+                ]
+                let event = "data: \(notice)\n\n"
+                let chunk = "\(String(event.utf8.count, radix: 16))\r\n\(event)\r\n"
+                try await peer.send(RawReply(chunk), on: listen)
+                guard case .toolsListChanged? = try await iterator.next() else {
+                    Issue.record("Expected the subscribed tools-list notification")
+                    return
+                }
+
+                _ = try await client.callTool("cached", arguments: ["place": "north"], options: request)
+                let fresh = try #require(peer.posts.last)
+                #expect(fresh.headers["mcp-param-location"] == "north")
+
+                let stale = catalog([cachedTool("held")], ttlMilliseconds: 60_000)
+                try await peer.send(.fixed(blocked.result(stale)), on: blocked)
+                _ = try await held
+                _ = try await client.callTool("held", arguments: ["place": "south"], options: request)
+                #expect(peer.posts.last?.headers["mcp-param-location"] == "south")
+                await subscription.cancel()
+            }
+            #expect(peer.posts.filter { $0.method == "tools/list" }.count == 4)
+        }
+    }
+
+    @Test func secondCorrelatedMismatchClearsTheFreshRetryMapping() async throws {
+        let errorData: JSONValue = ["fixture": "stale mapping"]
+        try await withRawPeer(route: { post, count in
+            switch post.method {
+            case "server/discover": return .fixed(post.result(modernDiscovery))
+            case "tools/list":
+                let header = count == 1 ? "Region" : count == 2 ? "Location" : "Destination"
+                return .fixed(post.result(catalog([cachedTool(header: header)], ttlMilliseconds: 60_000)))
+            default:
+                if count == 2 || count == 3 {
+                    return .fixed(post.error(-32020, "stale header", data: errorData), status: 400)
+                }
+                return .fixed(post.result(completeCall))
+            }
+        }) { peer, url in
+            try await withClient(url) { client in
+                _ = try await client.callTool("cached", arguments: ["place": "west"], options: request)
+                await #expect(throws: MCPError(code: -32020, message: "stale header", data: errorData)) {
+                    try await client.callTool("cached", arguments: ["place": "east"], options: request)
+                }
+                _ = try await client.callTool("cached", arguments: ["place": "north"], options: request)
+            }
+            #expect(peer.posts.map(\.method) == [
+                "server/discover", "tools/list", "tools/call", "tools/call", "tools/list", "tools/call",
+                "tools/list", "tools/call",
+            ])
+            let calls = peer.posts.filter { $0.method == "tools/call" }
+            #expect(calls.map { $0.headers["mcp-param-region"] } == ["west", "east", nil, nil])
+            #expect(calls.map { $0.headers["mcp-param-location"] } == [nil, nil, "east", nil])
+            #expect(calls.map { $0.headers["mcp-param-destination"] } == [nil, nil, nil, "north"])
         }
     }
 }

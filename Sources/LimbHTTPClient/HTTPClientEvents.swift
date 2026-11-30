@@ -6,7 +6,9 @@ import NIOCore
 enum HTTPPostEvents: Sendable {
     case none
     case operation(logicalID: RequestID, progressToken: RequestID?, logs: Bool, receive: ClientEventReceiver)
-    case subscription(logicalID: RequestID, receive: ClientEventReceiver)
+    case subscription(
+        logicalID: RequestID, watchTools: Bool, toolsChanged: @Sendable () -> Void, receive: ClientEventReceiver
+    )
 }
 
 extension HTTPClientConfiguration {
@@ -22,6 +24,7 @@ extension HTTPClientConfiguration {
             while true {
                 try Task.checkCancellation()
                 guard let buffer = try await iterator.next() else { break }
+                let receivedAt = byteLimit == nil ? nil : ContinuousClock.now
                 let chunk = buffer.readableBytesView
                 let available = min(chunk.count, (byteLimit ?? Int.max) - total)
                 let end = chunk.index(chunk.startIndex, offsetBy: available)
@@ -38,7 +41,7 @@ extension HTTPClientConfiguration {
                     do { message = try ClientMessage.decode(payload.span) }
                     catch { throw HTTPExchangeFailure.protocolViolation }
                     if let terminal = try await stream.process(message) {
-                        return HTTPPostResult(terminal: terminal, wireBytes: total)
+                        return HTTPPostResult(terminal: terminal, wireBytes: total, receivedAt: receivedAt)
                     }
                     parser.releaseFrame()
                     try Task.checkCancellation()
@@ -60,6 +63,7 @@ private struct HTTPEventStream {
     let id: RequestID
     let events: HTTPPostEvents
     private var acknowledged = false
+    private var toolsListChanged = false
 
     init(id: RequestID, events: HTTPPostEvents) {
         self.id = id
@@ -95,7 +99,7 @@ private struct HTTPEventStream {
             }
             await receive(.notification(source: .exchange(logicalID), method: method, params: params))
             return nil
-        case .subscription(let logicalID, let receive):
+        case .subscription(let logicalID, let watchTools, let toolsChanged, let receive):
             let source = ClientResponseSource.exchange(logicalID)
             if method == "notifications/cancelled" {
                 guard ClientSubscriptionWire.cancellationID(params) == id else { return nil }
@@ -111,10 +115,12 @@ private struct HTTPEventStream {
                 guard subscriptionID == id else { return nil }
                 guard !acknowledged else { throw HTTPExchangeFailure.protocolViolation }
                 acknowledged = true
+                toolsListChanged = watchTools && params["notifications"]?["toolsListChanged"] == true
             case "notifications/tools/list_changed", "notifications/prompts/list_changed",
                  "notifications/resources/list_changed", "notifications/resources/updated":
                 guard params["_meta"]?[MetaKey.subscriptionID].flatMap(RequestID.init(json:)) == id else { return nil }
                 guard acknowledged else { throw HTTPExchangeFailure.protocolViolation }
+                if method == "notifications/tools/list_changed", toolsListChanged { toolsChanged() }
             default:
                 return nil
             }

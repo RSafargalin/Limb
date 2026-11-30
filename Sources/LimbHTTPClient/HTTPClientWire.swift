@@ -318,6 +318,13 @@ enum HTTPTerminal: Sendable {
 struct HTTPPostResult: Sendable {
     let terminal: HTTPTerminal
     let wireBytes: Int
+    let receivedAt: ContinuousClock.Instant?
+
+    init(terminal: HTTPTerminal, wireBytes: Int, receivedAt: ContinuousClock.Instant? = nil) {
+        self.terminal = terminal
+        self.wireBytes = wireBytes
+        self.receivedAt = receivedAt
+    }
 }
 
 enum HTTPHead {
@@ -511,18 +518,18 @@ extension HTTPClientConfiguration {
             case .json: break
             case nil: throw HTTPExchangeFailure.protocolViolation
             }
-            let (message, size) = try await readJSON(
+            let (message, size, receivedAt) = try await readJSON(
                 response.body, byteLimit: byteLimit, emptyIsMalformed: unary, batchResponseID: acceptsBatch ? id : nil)
             switch message {
             case .response(let wireID, let result) where wireID == id:
-                return HTTPPostResult(terminal: .reply(result, status: status, correlated: true), wireBytes: size)
+                return HTTPPostResult(terminal: .reply(result, status: status, correlated: true), wireBytes: size, receivedAt: receivedAt)
             default: throw HTTPExchangeFailure.protocolViolation
             }
         }
         if (200...299).contains(status) { throw HTTPExchangeFailure.protocolViolation }
         if (400...499).contains(status), status != 429, HTTPHead.Media(response.headers) == .json {
             do {
-                let (message, size) = try await readJSON(response.body, byteLimit: byteLimit)
+                let (message, size, _) = try await readJSON(response.body, byteLimit: byteLimit)
                 switch message {
                 case .response(let wireID, .failure(let error)) where wireID == id:
                     return HTTPPostResult(terminal: .reply(.failure(error), status: status, correlated: true), wireBytes: size)
@@ -542,10 +549,11 @@ extension HTTPClientConfiguration {
     private func readJSON(
         _ body: HTTPClientResponse.Body, byteLimit: Int?, emptyIsMalformed: Bool = false,
         batchResponseID: RequestID? = nil
-    ) async throws -> (ClientMessage, Int) {
+    ) async throws -> (ClientMessage, Int, ContinuousClock.Instant?) {
         var payload: [UInt8] = []
         defer { bytes.release(payload.count) }
         try await readPostPayload(body, into: &payload, byteLimit: byteLimit)
+        let receivedAt = byteLimit == nil ? nil : ContinuousClock.now
         guard !payload.isEmpty else { throw emptyIsMalformed ? HTTPExchangeFailure.protocolViolation : .lost }
         do {
             if let batchResponseID {
@@ -553,9 +561,9 @@ extension HTTPClientConfiguration {
                 guard messages.count == 1, case .response = messages[0] else {
                     throw HTTPExchangeFailure.protocolViolation
                 }
-                return (messages[0], payload.count)
+                return (messages[0], payload.count, receivedAt)
             }
-            return (try ClientMessage.decode(payload.span), payload.count)
+            return (try ClientMessage.decode(payload.span), payload.count, receivedAt)
         } catch {
             throw HTTPExchangeFailure.protocolViolation
         }

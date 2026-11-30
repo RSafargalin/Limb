@@ -66,6 +66,7 @@ private final class HTTPWorkerCancellation: Sendable {
 actor HTTPClientTransport: ClientTransport {
     nonisolated let pool: HTTPPool
     private let configuration: HTTPClientConfiguration
+    private let catalog: HTTPToolMappingCache?
     private var ordinary: [RequestID: Task<Void, Never>] = [:]
     private var subscriptions: [RequestID: Task<Void, Never>] = [:]
     private var shutdown: Task<Void, Never>?
@@ -77,6 +78,7 @@ actor HTTPClientTransport: ClientTransport {
         var configuration = configuration
         configuration.authorizationPhase = .operation
         self.configuration = configuration
+        catalog = configuration.authorizationCoordinator == nil ? HTTPToolMappingCache() : nil
         pool = HTTPPool(maxPending: configuration.maxPending, http1ConnectionInitializer: http1ConnectionInitializer)
     }
 
@@ -95,14 +97,14 @@ actor HTTPClientTransport: ClientTransport {
         }
         let cancellation = HTTPWorkerCancellation()
         guard submission.observeWithdrawal({ _ in cancellation.cancel() }) else { return }
-        let task = Task { [configuration, pool] in
+        let task = Task { [configuration, pool, catalog] in
             defer {
                 cancellation.retire()
                 if subscription { subscriptions.removeValue(forKey: request.id) }
                 else { ordinary.removeValue(forKey: request.id) }
             }
             await configuration.run(
-                request, submission: submission, cancel: { _ in cancellation.cancel() }, in: pool, receive: receive)
+                request, submission: submission, cancel: { _ in cancellation.cancel() }, in: pool, catalog: catalog, receive: receive)
         }
         if subscription { subscriptions[request.id] = task } else { ordinary[request.id] = task }
         cancellation.install(task)
@@ -115,6 +117,7 @@ actor HTTPClientTransport: ClientTransport {
 
     func close() async {
         if let shutdown { await shutdown.value; return }
+        catalog?.invalidate(closing: true)
         let workers = Array(ordinary.values) + Array(subscriptions.values)
         let shutdown = Task { [pool] in
             for worker in workers { worker.cancel() }
@@ -130,28 +133,29 @@ extension HTTPClientConfiguration {
     @concurrent
     fileprivate func run(
         _ request: ClientRequest, submission: ClientSubmission, cancel: @escaping @Sendable (ClientCancellation) -> Void,
-        in pool: HTTPPool, receive: @escaping ClientEventReceiver
+        in pool: HTTPPool, catalog: HTTPToolMappingCache?, receive: @escaping ClientEventReceiver
     ) async {
         let id = request.id
         let source = ClientResponseSource.exchange(id)
         let event: ClientTransportEvent
         do {
             let toolHeaders = try await request.method == "tools/call"
-                ? HTTPToolCatalog.headers(for: request, submission: submission, refresh: false, configuration: self, in: pool)
+                ? HTTPToolCatalog.headers(for: request, submission: submission, refresh: false, configuration: self, in: pool, cache: catalog)
                 : HTTPHeaders()
             let outgoing = try prepare(id: id, method: request.method, params: request.params, toolHeaders: toolHeaders)
             try Task.checkCancellation()
             var result = try await post(
                 outgoing, id: id, in: pool, until: request.deadline,
-                events: postEvents(for: request, params: request.params, receive: receive),
+                events: postEvents(for: request, params: request.params, submission: submission, catalog: catalog, receive: receive),
                 admission: {
                     try Task.checkCancellation()
                     guard submission.claim(onCancel: cancel) else { throw CancellationError() }
                 })
-            if case .reply(.failure(let error), status: 400, correlated: true) = result.terminal,
-               error.code == MCPError.Code.headerMismatch, request.httpRetry?.take() == true {
+            let mismatch = result.terminal.headerMismatch
+            if mismatch != nil, request.method == "tools/call" { catalog?.invalidate() }
+            if let error = mismatch, request.httpRetry?.take() == true {
                 try Task.checkCancellation()
-                let replacement = try await HTTPToolCatalog.headers(for: request, submission: submission, refresh: true, configuration: self, in: pool)
+                let replacement = try await HTTPToolCatalog.headers(for: request, submission: submission, refresh: true, configuration: self, in: pool, cache: catalog)
                 if !HTTPToolCatalog.matches(toolHeaders, replacement) {
                     let retryID = RequestID("limb-http-\(id)-retry")
                     var retryParams = request.params
@@ -170,10 +174,11 @@ extension HTTPClientConfiguration {
                     }
                     result = try await post(
                         retry, id: retryID, in: pool, until: request.deadline,
-                        events: postEvents(for: request, params: retryParams, receive: receive),
+                        events: postEvents(for: request, params: retryParams, submission: submission, catalog: catalog, receive: receive),
                         admission: {
                             guard submission.permitsHTTPSend() else { throw CancellationError() }
                         })
+                    if request.method == "tools/call", result.terminal.headerMismatch != nil { catalog?.invalidate() }
                 }
             }
             switch result.terminal {
@@ -210,12 +215,26 @@ extension HTTPClientConfiguration {
     }
 
     private func postEvents(
-        for request: ClientRequest, params: JSONObject, receive: @escaping ClientEventReceiver
+        for request: ClientRequest, params: JSONObject, submission: ClientSubmission, catalog: HTTPToolMappingCache?,
+        receive: @escaping ClientEventReceiver
     ) -> HTTPPostEvents {
-        if request.method == "subscriptions/listen" { return .subscription(logicalID: request.id, receive: receive) }
+        if request.method == "subscriptions/listen" {
+            let watchTools = params["notifications"]?["toolsListChanged"] == true
+            return .subscription(logicalID: request.id, watchTools: watchTools, toolsChanged: {
+                if submission.permitsHTTPSend() { catalog?.invalidate() }
+            }, receive: receive)
+        }
         let meta = params["_meta"]?.objectValue
         return .operation(
             logicalID: request.id, progressToken: meta?[MetaKey.progressToken].flatMap(RequestID.init(json:)),
             logs: meta?[MetaKey.logLevel] != nil, receive: receive)
+    }
+}
+
+private extension HTTPTerminal {
+    var headerMismatch: MCPError? {
+        guard case .reply(.failure(let error), status: 400, correlated: true) = self,
+              error.code == MCPError.Code.headerMismatch else { return nil }
+        return error
     }
 }

@@ -44,10 +44,25 @@ enum HTTPToolCatalog {
     }
 
     static func headers(
-        for request: ClientRequest, submission: ClientSubmission, refresh: Bool, configuration: HTTPClientConfiguration, in pool: HTTPPool
+        for request: ClientRequest, submission: ClientSubmission, refresh: Bool,
+        configuration: HTTPClientConfiguration, in pool: HTTPPool, cache: HTTPToolMappingCache?
     ) async throws -> HTTPHeaders {
         guard let name = request.params["name"]?.stringValue else {
             throw HTTPExchangeFailure.preparation(.invalidHeaderValue)
+        }
+        try Task.checkCancellation()
+        let key = ExactString(name)
+        let lookup = cache?.lookup(key, refresh: refresh) ?? .uncached
+        if case .hit(let mappings) = lookup {
+            return try headers(for: request.params["arguments"], mappings: mappings)
+        }
+        var observedAt: ContinuousClock.Instant?
+        var entry: HTTPToolMappingCache.Entry?
+        defer {
+            if case .miss(let generation) = lookup {
+                cache?.finish(
+                    key, generation: generation, observedAt: observedAt, entry: Task.isCancelled ? nil : entry)
+            }
         }
         var cursor: String?
         var visited: Set<ExactString> = []
@@ -72,34 +87,51 @@ enum HTTPToolCatalog {
             } catch HTTPExchangeFailure.protocolViolation {
                 throw HTTPExchangeFailure.preparation(.invalidCatalog)
             }
-            try Task.checkCancellation()
             remaining -= outcome.wireBytes
             let body: JSONValue
-            switch outcome.terminal {
-            case .reply(.success(let result), _, _): body = result
-            case .reply(.failure(let error), _, _): throw HTTPExchangeFailure.preparation(.catalogRPCError(error))
-            case .rejected(let status): throw HTTPExchangeFailure.preparation(.catalogRejected(status: status))
-            case .authorization(let status, let challenges): throw HTTPExchangeFailure.authorization(status, challenges)
-            case .subscriptionEnded: throw HTTPExchangeFailure.preparation(.invalidCatalog)
+            do {
+                switch outcome.terminal {
+                case .reply(.success(let result), _, _): body = result
+                case .reply(.failure(let error), _, _): throw HTTPExchangeFailure.preparation(.catalogRPCError(error))
+                case .rejected(let status): throw HTTPExchangeFailure.preparation(.catalogRejected(status: status))
+                case .authorization(let status, let challenges): throw HTTPExchangeFailure.authorization(status, challenges)
+                case .subscriptionEnded: throw HTTPExchangeFailure.preparation(.invalidCatalog)
+                }
+            } catch {
+                try Task.checkCancellation()
+                throw error
             }
             guard body["resultType"] == "complete", let tools = body["tools"]?.arrayValue,
                   let ttl = body["ttlMs"]?.numberValue, ttl.isInteger,
                   body["cacheScope"] == "public" || body["cacheScope"] == "private" else {
+                try Task.checkCancellation()
                 throw HTTPExchangeFailure.preparation(.invalidCatalog)
             }
             if let metadata = body["_meta"], metadata.objectValue == nil {
+                try Task.checkCancellation()
                 throw HTTPExchangeFailure.preparation(.invalidCatalog)
             }
             if let next = body["nextCursor"], next.stringValue == nil {
+                try Task.checkCancellation()
                 throw HTTPExchangeFailure.preparation(.invalidCatalog)
             }
+            if Task.isCancelled {
+                observedAt = outcome.receivedAt
+                throw CancellationError()
+            }
             if let tool = tools.first(where: { $0["name"]?.stringValue?.isBytewiseEqual(to: name) == true }) {
+                observedAt = outcome.receivedAt
+                try Task.checkCancellation()
                 guard let mappings = mappings(for: tool) else {
                     throw HTTPExchangeFailure.preparation(.unavailableTool)
+                }
+                if case .miss = lookup, page == 0, let receivedAt = observedAt {
+                    entry = .init(mappings: mappings, name: key, ttl: ttl, receivedAt: receivedAt)
                 }
                 return try headers(for: request.params["arguments"], mappings: mappings)
             }
             guard let next = body["nextCursor"]?.stringValue else {
+                observedAt = outcome.receivedAt
                 throw HTTPExchangeFailure.preparation(.unavailableTool)
             }
             guard visited.insert(ExactString(next)).inserted, remaining > 0 else {
