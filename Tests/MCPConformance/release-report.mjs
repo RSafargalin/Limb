@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { classifyAttempt, classifyReport } from "./report-qualification.mjs";
 
 const roles = new Set(["client", "server"]);
 const codecs = new Set(["default", "FoundationJSON"]);
 const dispositions = new Set(["executed", "not_run", "unsupported_fixture"]);
 const checkStatuses = new Set(["SUCCESS", "INFO", "WARNING", "FAILURE", "SKIPPED"]);
-const requiredFailures = new Set(["failed", "warning", "revision_mismatch"]);
 const commitPattern = /^[a-f0-9]{40}$/;
 const digestPattern = /^[a-f0-9]{64}$/;
 const revisionPattern = /^\d{4}-\d{2}-\d{2}$/;
@@ -193,37 +193,6 @@ function readObservations(directory, records, cells, commit, runner, fixtures) {
   return observations;
 }
 
-function coversVariants(available, needed) {
-  const counts = new Map();
-  for (const { id, name } of available) {
-    const key = JSON.stringify([id, name]);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  for (const { id, name } of needed) {
-    const key = JSON.stringify([id, name]);
-    const count = counts.get(key) ?? 0;
-    if (count === 0) return false;
-    counts.set(key, count - 1);
-  }
-  return true;
-}
-
-function classifyAttempt(cell, observation) {
-  const { exitCode, signal, wireRevision, checks } = observation;
-  const results = checks?.results ?? [];
-  const statuses = new Set(results.map(({ status }) => status));
-  if ((exitCode !== null && exitCode !== 0) || signal !== null || statuses.has("FAILURE")) return "failed";
-  if (statuses.has("WARNING")) return "warning";
-  if (wireRevision !== null && wireRevision !== cell.revision) return "revision_mismatch";
-  if (exitCode !== 0 || (cell.wireRequired && wireRevision === null) || cell.expectedChecks.length === 0) {
-    return "unverified";
-  }
-  const successes = results.filter(({ status }) => status === "SUCCESS");
-  const skips = results.filter(({ status }) => status === "SKIPPED");
-  if (!coversVariants(successes, cell.expectedChecks) || !coversVariants(cell.allowedSkips, skips)) return "unverified";
-  return "passed";
-}
-
 function reportRow(cell, observation) {
   const disposition = observation?.disposition ?? null;
   const attemptStatus = observation?.attempted ? classifyAttempt(cell, observation) : null;
@@ -259,13 +228,7 @@ function buildReport(manifestPath) {
   for (const row of matrix) {
     totals[row.status] = (totals[row.status] ?? 0) + 1;
   }
-  const required = matrix.filter((row) => row.required);
-  let status = "incomplete";
-  if (required.some((row) => requiredFailures.has(row.status))) {
-    status = "failed";
-  } else if (required.length > 0 && required.every((row) => row.status === "passed")) {
-    status = "passed";
-  }
+  const status = classifyReport(matrix);
   return { schemaVersion, commit, environment, runner, fixtures: Array.from(fixtures.values()), status, totals, matrix };
 }
 
