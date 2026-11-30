@@ -82,6 +82,61 @@ struct HTTPTransportTests {
         }
     }
 
+    @Test func modernResourceAndPromptHeadersMirrorTheirSourceFields() async throws {
+        let revision = "2026-07-28"
+        let path = "memo:///note"
+        let unicodePath = "memo:///café"
+        let paddedPrompt = " explain "
+        let sentinelPrompt = "=?base64?SGVsbG8=?="
+        let resources: [(value: String, header: String)] = [
+            (path, path),
+            (unicodePath, "=?base64?bWVtbzovLy9jYWbDqQ==?="),
+        ]
+        let prompts: [(value: String, header: String)] = [
+            ("explain", "explain"),
+            (paddedPrompt, "=?base64?IGV4cGxhaW4g?="),
+            (sentinelPrompt, "=?base64?PT9iYXNlNjQ/U0dWc2JHOD0/PQ==?="),
+        ]
+        try await withRawPeer(route: { post, _ in
+            switch post.method {
+            case "server/discover":
+                return .fixed(post.result(modernDiscovery))
+            case "resources/read":
+                return .fixed(post.result([
+                    "resultType": "complete", "ttlMs": 0, "cacheScope": "private", "contents": [],
+                ]))
+            case "prompts/get":
+                return .fixed(post.result([
+                    "resultType": "complete", "ttlMs": 0, "cacheScope": "private", "messages": [],
+                ]))
+            default:
+                return .fixed(post.error(-32601, "Unexpected method", data: nil), status: 404)
+            }
+        }) { peer, url in
+            try await withClient(url) { client in
+                #expect(client.protocolVersion.rawValue == revision)
+                for (uri, _) in resources {
+                    _ = try await client.readResource(uri, options: request)
+                }
+                for (name, _) in prompts {
+                    _ = try await client.getPrompt(name, options: request)
+                }
+            }
+            let posts = peer.posts
+            let expected = resources.map { (method: "resources/read", source: "uri", $0.value, $0.header) }
+                + prompts.map { (method: "prompts/get", source: "name", $0.value, $0.header) }
+            #expect(posts.map(\.method) == ["server/discover"] + expected.map { $0.method })
+            for (post, (method, source, value, header)) in zip(posts.dropFirst(), expected) {
+                #expect(post.method == method)
+                #expect(post.params[source] == .string(value))
+                #expect(post.headers["mcp-method"] == method)
+                #expect(post.headers["mcp-name"] == header)
+                #expect(post.headers["mcp-protocol-version"] == revision)
+                #expect(post.params["_meta"]?["io.modelcontextprotocol/protocolVersion"] == .string(revision))
+            }
+        }
+    }
+
     @Test func discoveryVersionErrorRetainsDataAndClosesItsPool() async throws {
         let data: JSONValue = ["supported": ["2025-11-25"], "requested": "2026-07-28"]
         try await withRawPeer(route: { post, _ in

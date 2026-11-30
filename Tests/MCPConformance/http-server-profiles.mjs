@@ -26,6 +26,42 @@ const scenarios = [
   },
 ];
 
+const standardRejection = 'sep-2243-server-reject-invalid-headers';
+const standardErrorCode = 'sep-2243-server-reject-error-code';
+const customErrorCode = 'sep-2243-server-reject-param-mismatch';
+const headerCase = 'sep-2243-header-name-case-insensitive';
+const paramMatch = 'sep-2243-server-validate-param-match';
+const invalidParam = 'sep-2243-server-reject-invalid-param-chars';
+// Request IDs are assigned by the pinned stock runner.
+const headerScenarios = [
+  {
+    name: 'http-header-validation',
+    revisions: ['2026-07-28'],
+    responses: [
+      [100, standardRejection, 'ServerRejectsMismatchedMethodHeader', standardErrorCode],
+      [101, standardRejection, 'ServerRejectsMissingMethodHeader', standardErrorCode],
+      [102, standardRejection, 'ServerRejectsMismatchedNameHeader', standardErrorCode],
+      [103, 'sep-2243-server-accepts-whitespace-header-value', 'ServerAcceptsWhitespaceHeaderValue'],
+      [104, standardRejection, 'ServerRejectsMissingNameHeader', standardErrorCode],
+      [105, headerCase, 'ServerAcceptsLowercaseHeaderName'],
+      [106, headerCase, 'ServerAcceptsUppercaseHeaderName'],
+      [107, standardRejection, 'ServerRejectsCaseMismatchValue', standardErrorCode],
+    ],
+  },
+  {
+    name: 'http-custom-header-server-validation',
+    revisions: ['2026-07-28'],
+    responses: [
+      [200, 'sep-2243-server-decode-base64', 'ServerAcceptsValidBase64'],
+      [201, invalidParam, 'ServerRejectsInvalidBase64Padding', customErrorCode],
+      [202, invalidParam, 'ServerRejectsInvalidBase64Chars', customErrorCode],
+      [203, paramMatch, 'ServerLiteralMissingBase64Prefix'],
+      [204, paramMatch, 'ServerLiteralMissingBase64Suffix'],
+      [205, paramMatch, 'ServerRejectsMissingCustomHeader', customErrorCode],
+    ],
+  },
+];
+
 function start(command, args, env = process.env) {
   const child = spawn(command, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
   const result = { command, args, stdout: '', stderr: '' };
@@ -119,6 +155,33 @@ async function startFixture(binary, revision, fixedPort, report) {
   }
 }
 
+function verifyHeaderResponse({ name, details }, requestID, rejected, listsTools) {
+  const { responseStatus, responseBody } = details ?? {};
+  assert.equal(responseStatus, rejected ? 400 : 200, `${name} returned an unexpected HTTP status`);
+  assert.equal(responseBody?.jsonrpc, '2.0', `${name} expected a JSON-RPC response`);
+  assert.equal(responseBody.id, requestID, `${name} expected the request ID in the response`);
+  const { error, result } = responseBody;
+  if (rejected) {
+    assert.equal(error?.code, -32020, `${name} expected a HeaderMismatch error`);
+    assert.equal(typeof error.message, 'string', `${name} expected a JSON-RPC error message string`);
+    assert.equal(result, undefined, `${name} included a result in an error response`);
+  } else {
+    assert.equal(error, undefined, `${name} returned a JSON-RPC error`);
+    if (listsTools) {
+      const tools = result?.tools;
+      assert.ok(Array.isArray(tools) && tools.length > 0 && tools.every(
+        (tool) => typeof tool?.name === 'string' && tool.name.length > 0,
+      ), `${name} expected a nonempty tools list with tool names`);
+    } else {
+      assert.equal(result?.resultType, 'complete', `${name} expected an ordinary tool result`);
+      assert.ok(result.isError === undefined || result.isError === false,
+        `${name} returned a tool error: ${JSON.stringify(result.content)}`);
+      assert.ok(result.content?.some(({ type, text }) => type === 'text' && typeof text === 'string' && text.length > 0),
+        `${name} expected text content`);
+    }
+  }
+}
+
 async function verifyChecks(directory, scenario, result, report) {
   assert.equal(result.timeout, undefined);
   assert.equal(result.spawnError, undefined);
@@ -129,11 +192,28 @@ async function verifyChecks(directory, scenario, result, report) {
   const checks = JSON.parse(await readFile(join(directory, entries[0], 'checks.json'), 'utf8'));
   report.checks = checks;
   for (const check of checks) {
-    assert.equal(check.status, 'SUCCESS', `${check.id}: ${check.errorMessage ?? check.status}`);
-    assert.equal(check.errorMessage, undefined, `${check.id} emitted an error message`);
+    assert.equal(check.status, 'SUCCESS', `${check.id} (${check.name}): ${check.errorMessage ?? check.status}`);
+    assert.equal(check.errorMessage, undefined, `${check.id} (${check.name}) emitted an error message`);
   }
-  assert.deepEqual(checks.map((check) => check.id).sort(), [...scenario.checks].sort(),
-    'Unexpected stock runner check IDs or count');
+  if (scenario.responses) {
+    const expectedChecks = [['wire-schema-valid', 'WireSchemaValid']];
+    // Stock checks can accept result-less successes and errors with mismatched request IDs.
+    for (const [requestID, checkID, name, errorCodeID] of scenario.responses) {
+      const responseChecks = [[checkID, name]];
+      if (errorCodeID) responseChecks.push([errorCodeID, `${name}ErrorCode`]);
+      expectedChecks.push(...responseChecks);
+      for (const [id, responseCheck] of responseChecks) {
+        const check = checks.find((check) => check.id === id && check.name === responseCheck);
+        assert.ok(check, `Missing stock check ${responseCheck}`);
+        verifyHeaderResponse(check, requestID, Boolean(errorCodeID), checkID === headerCase);
+      }
+    }
+    assert.deepEqual(checks.map(({ id, name }) => [id, name]).sort(), expectedChecks.sort(),
+      'Unexpected stock runner check IDs, variant names, or count');
+  } else {
+    assert.deepEqual(checks.map((check) => check.id).sort(), [...scenario.checks].sort(),
+      'Unexpected stock runner check IDs or count');
+  }
   assert.equal(result.code, 0, 'Stock conformance runner exited unsuccessfully');
 }
 
@@ -192,10 +272,13 @@ async function verifyInvalidPort(codec, binary, value, root) {
   return passed;
 }
 
-const args = process.argv.slice(2).map((argument) => resolve(argument));
+const args = process.argv.slice(2);
+const includeHeaders = args[0] === '--include-headers';
+if (includeHeaders) args.shift();
 assert.equal(args.length, 4,
-  'usage: http-server-profiles.mjs <conformance dist/index.js> <default fixture> <FoundationJSON fixture> <new report directory>');
-const [runner, defaultFixture, foundationFixture, root] = args;
+  'usage: http-server-profiles.mjs [--include-headers] <conformance dist/index.js> <default fixture> <FoundationJSON fixture> <new report directory>');
+const [runner, defaultFixture, foundationFixture, root] = args.map((argument) => resolve(argument));
+const selectedScenarios = includeHeaders ? [...scenarios, ...headerScenarios] : scenarios;
 const version = await run(process.execPath, [runner, '--version'], 5_000);
 assert.equal(version.code, 0, version.stderr);
 assert.equal(version.stdout.trim(), runnerVersion, 'Unexpected stock conformance runner version');
@@ -207,7 +290,7 @@ let total = 0;
 let invalidPortsRejected = 0;
 let invalidPortCases = 0;
 for (const [codec, binary] of [['default', defaultFixture], ['FoundationJSON', foundationFixture]]) {
-  for (const scenario of scenarios) {
+  for (const scenario of selectedScenarios) {
     for (const revision of scenario.revisions) {
       total++;
       if (await verifyCell(codec, binary, revision, scenario, runner, root)) passed++;

@@ -24,6 +24,19 @@ import LimbHTTPServer
         config.budgets = .network
         let server = Server(configuration: config)
 
+        if version == .v2026_07_28 {
+            // The header validation runner calls the first listed tool with empty arguments.
+            try server.register(tool: ToolDefinition(
+                name: "test_header_validation",
+                description: "Return the optional text mirrored in Mcp-Param-Text.",
+                inputSchema: [
+                    "type": "object", "properties": ["text": ["type": "string", "x-mcp-header": "Text"]],
+                ]
+            )) { args, _ in
+                .text(args["text"]?.stringValue ?? "No text was supplied.")
+            }
+        }
+
         try server.register(tool: ToolDefinition(
             name: "echo",
             description: "Return the supplied text.",
