@@ -6,6 +6,7 @@ import { access, mkdir, readFile, readdir, realpath, stat, symlink, writeFile } 
 import { createServer, isIP } from 'node:net';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyRejection } from './auth-modern-rejection.mjs';
 import { diagnosticSeparator, parseFrozenDiagnostics, parseLegacyDiagnostics } from './diagnostic-inventory.mjs';
 import { clientReceipts, serverObserver, summarizeWire } from './required-matrix-wire.mjs';
 
@@ -37,12 +38,24 @@ const modernOAuthScenarios = new Set([
   'auth/iss-supported',
   'auth/iss-not-advertised',
 ]);
+const modernOAuthRejections = new Set([
+  'auth/resource-mismatch',
+  'auth/metadata-issuer-mismatch',
+  'auth/iss-supported-missing',
+  'auth/iss-wrong-issuer',
+  'auth/iss-unexpected',
+  'auth/iss-normalized',
+]);
 const dnsScenario = 'dns-rebinding-protection';
 const node = process.execPath;
 const reporter = fileURLToPath(new URL('./release-report.mjs', import.meta.url));
 const clientWrapper = fileURLToPath(new URL('./required-matrix-client.mjs', import.meta.url));
 const active = new Set();
 let stopping = false;
+
+function expectsOAuthRejection({ role, revision, scenario }) {
+  return role === 'client' && revision === '2026-07-28' && modernOAuthRejections.has(scenario);
+}
 
 function digest(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -330,18 +343,22 @@ async function prepare(receiptPath, output) {
   const matrix = inventory.flatMap((scenario) => codecs.map((codec) => {
     const { role } = scenario;
     const key = scopeKey(scenario);
-    const oauth = oauthScenarios.has(scenario.scenario)
+    const oauthRejection = expectsOAuthRejection(scenario);
+    const oauth = oauthScenarios.has(scenario.scenario) || oauthRejection
       || (scenario.revision === '2026-07-28' && modernOAuthScenarios.has(scenario.scenario));
     const profile = !diagnostic && role === 'client' && oauth ? 'oauth' : 'ordinary';
     const fixture = profiles.get(profileKey({ role, codec, profile }));
     assert.ok(fixture, `Missing ${profile} fixture for ${role}/${codec}`);
-    const wireRequired = !(role === 'server' && scenario.scenario === dnsScenario);
+    const directDNS = role === 'server' && scenario.scenario === dnsScenario;
+    const wireReason = oauthRejection
+      ? 'Expected typed OAuth refusal before MCP negotiation. Requires the modern discovery request and stock OAuth trace.'
+      : directDNS ? 'Direct DNS-rebinding transport probe may never negotiate MCP' : undefined;
     const { expectedChecks = [], allowedSkips } = oracles.get(key) ?? {};
     const skip = skips.get(key);
     return {
-      ...scenario, codec, fixture: fixture.id, required: !diagnostic, wireRequired,
+      ...scenario, codec, fixture: fixture.id, required: !diagnostic, wireRequired: wireReason === undefined,
       ...(skip ? { diagnosticSkip: { kind: skip.kind, reason: skip.reason } } : {}),
-      ...(wireRequired ? {} : { wireReason: 'Direct DNS-rebinding transport probe may never negotiate MCP' }),
+      ...(wireReason === undefined ? {} : { wireReason }),
       expectedChecks, ...(allowedSkips === undefined ? {} : { allowedSkips }),
     };
   }));
@@ -500,7 +517,7 @@ async function stockChecks(directory, output) {
     assert.ok(record(value) && nonempty(value.id) && nonempty(value.name) && statusNames.includes(value.status), `Malformed stock check in ${path}`);
     ++counts[value.status];
   }
-  return { checks: { path: relative(output, path), sha256: digest(bytes) }, counts, path };
+  return { checks: { path: relative(output, path), sha256: digest(bytes) }, counts, path, values };
 }
 
 async function runCell(cell, index, settings, output, fixtures) {
@@ -532,19 +549,41 @@ async function runCell(cell, index, settings, output, fixtures) {
   const { runnerResult, fixtureResult, issue } = cell.role === 'server'
     ? await runServer(cell, binary, settings, directory, args, receipts)
     : await runClient(cell, binary, settings, directory, args);
-  const { checks, counts, path } = await stockChecks(join(directory, 'stock'), output);
+  const { checks, counts, path, values } = await stockChecks(join(directory, 'stock'), output);
+  const oauthRejection = expectsOAuthRejection(cell);
+  const fixtureExitedCleanly = !issue && fixtureResult?.exitCode === 0 && !fixtureResult.signal
+    && !fixtureResult.error && !fixtureResult.timedOut;
+  const runnerFailed = Boolean(runnerResult && (runnerResult.error || runnerResult.signal || runnerResult.timedOut || runnerResult.exitCode !== 0));
+  let rejectionProof;
+  let rejectionIssue;
   if (cell.role === 'client') {
     const raw = await readIfPresent(join(directory, 'fixture.stdout'));
     const stock = path ? await readIfPresent(join(dirname(path), 'stdout.txt')) : null;
     if (raw) clientReceipts(raw.toString('utf8'), cell, receipts, 'fixture stdout limb-client-negotiation');
     if (stock) clientReceipts(stock.toString('utf8'), cell, receipts, 'stock stdout.txt limb-client-negotiation');
+    if (oauthRejection) {
+      try {
+        assert.ok(fixtureExitedCleanly && runnerResult?.exitCode === 0 && !runnerFailed, 'Expected clean fixture and stock runner exits');
+        assert.ok(receipts.length === 0, 'Expected no MCP negotiation receipt');
+        assert.ok(values && raw && stock, 'Missing stock checks or a capture of fixture stdout');
+        assert.ok(raw.equals(stock), 'Fixture stdout differs from the stock capture');
+        rejectionProof = verifyRejection(values, stock.toString('utf8'), scenario, revision);
+      } catch (error) {
+        rejectionIssue = `Unverified early OAuth refusal: ${error.message}`;
+      }
+    }
   }
-  const { wireRevision, wireSource, issue: wireIssue } = summarizeWire(receipts);
-  await save(join(directory, 'wire.json'), { receipts, wireRevision, wireSource, issue: wireIssue });
+  const wire = oauthRejection
+    ? { wireRevision: null, wireSource: null, issue: rejectionIssue }
+    : summarizeWire(receipts);
+  const { wireRevision, wireSource } = wire;
+  await save(join(directory, 'wire.json'), {
+    receipts: oauthRejection ? [] : receipts, ...wire,
+    ...(rejectionProof === undefined ? {} : { rejectionProof }),
+  });
 
-  const fixtureFailed = Boolean(issue || fixtureResult?.error || fixtureResult?.timedOut ||
+  const fixtureFailed = Boolean(issue || rejectionIssue || fixtureResult?.error || fixtureResult?.timedOut ||
     (fixtureResult && (fixtureResult.signal || fixtureResult.exitCode !== 0)));
-  const runnerFailed = Boolean(runnerResult && (runnerResult.error || runnerResult.signal || runnerResult.timedOut || runnerResult.exitCode !== 0));
   const execution = runnerFailed ? runnerResult : fixtureFailed ? fixtureResult : runnerResult;
   const signal = execution?.signal ?? null;
   const exitCode = signal ? null : Number.isInteger(execution?.exitCode) && execution.exitCode >= 0
@@ -552,17 +591,17 @@ async function runCell(cell, index, settings, output, fixtures) {
     : null;
   const gap = settings.gaps.get(scopeKey(cell));
   const failedAttempt = fixtureFailed || runnerFailed || counts?.FAILURE > 0;
-  const unavailable = Boolean(gap && receipts.length === 0 && failedAttempt);
+  const unavailable = Boolean(!oauthRejection && gap && receipts.length === 0 && failedAttempt);
   const observation = {
     ...stamps, disposition: unavailable ? 'unsupported_fixture' : 'executed',
     exitCode, signal, wireRevision, wireSource, checks,
-    ...(unavailable ? { reason: gap.reason } : {}),
+    ...(unavailable ? { reason: gap.reason } : rejectionIssue ? { reason: rejectionIssue } : {}),
   };
   const stockPassed = !runnerFailed && runnerResult?.exitCode === 0 && counts?.SUCCESS > 0 && counts.FAILURE === 0 && counts.WARNING === 0;
   const stockResult = {
     ...identity, exitCode: runnerResult?.exitCode ?? null, signal: runnerResult?.signal ?? null,
     fixtureFailed, counts, stockPassed: Boolean(stockPassed),
-    issue: [issue, runnerResult?.timedOut ? 'Stock runner watchdog expired' : undefined].filter(Boolean).join('. ') || undefined,
+    issue: [issue, rejectionIssue, runnerResult?.timedOut ? 'Stock runner watchdog expired' : undefined].filter(Boolean).join('. ') || undefined,
   };
   await save(join(directory, 'stock-result.json'), stockResult);
   await save(join(directory, 'observation.json'), observation);

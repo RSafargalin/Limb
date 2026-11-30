@@ -33,9 +33,11 @@ const modernOAuthScenarios = [
   "auth/iss-supported",
   "auth/iss-not-advertised",
 ];
+const rejectionScenario = "auth/metadata-issuer-mismatch";
+const rejectionVerdict = "sep-2468-client-validate-metadata-issuer";
 const inventory = {
   server: ["tools-list", "dns-rebinding-protection"],
-  client: ["tools_call", ...oauthScenarios, "auth/metadata-issuer-mismatch"],
+  client: ["tools_call", ...oauthScenarios, "auth/missing-client-id"],
 };
 const expected = { id: "test", name: "expected success" };
 const commit = "ab".repeat(20);
@@ -90,7 +92,9 @@ if (copiedNegotiation) {
     env: { ...process.env, MCP_CONFORMANCE_SCENARIO: scenario, MCP_CONFORMANCE_PROTOCOL_VERSION: revision },
   });
   assert.ifError(child.error);
-  writeFileSync(join(output, "stdout.txt"), child.stdout);
+  const changedStdout = config.mode === "rejection-stdout" && scenario === config.rejectionScenario
+    && revision === config.versions[1];
+  writeFileSync(join(output, "stdout.txt"), child.stdout + (changedStdout ? "\n" : ""));
   writeFileSync(join(output, "stderr.txt"), child.stderr);
   assert.equal(child.status, 0, child.stderr);
   if (config.mode === "failures" && revision === config.versions[0] && scenario === "auth/pre-registration") {
@@ -170,6 +174,51 @@ if (config.mode === "missing-process" && role === "server"
     && revision === config.versions[1] && scenario === "tools-list") {
   checks.push({ id: "warning", name: "check warning", status: "WARNING" });
 }
+if (role === "client" && scenario === config.rejectionScenario && revision === config.versions[1]) {
+  const prmPath = "/.well-known/oauth-protected-resource/mcp";
+  const asPath = "/.well-known/oauth-authorization-server";
+  const resourceOrigin = "http://127.0.0.1:8111";
+  const issuer = "http://127.0.0.1:8112";
+  const metadataIssuer = "https://attacker.example.com";
+  const trace = (id, method, path, fields = {}) => ({
+    id, name: id, status: "INFO", details: { method, path, ...fields },
+  });
+  checks.push(
+    trace("incoming-request", "POST", "/mcp", {
+      mcpMethod: "server/discover",
+      body: { jsonrpc: "2.0", id: 1, method: "server/discover", params: {
+        _meta: { "io.modelcontextprotocol/protocolVersion": revision },
+      } },
+    }),
+    trace("outgoing-response", "POST", "/mcp", {
+      statusCode: 401, mcpMethod: "server/discover",
+      headers: { "www-authenticate": 'Bearer resource_metadata="' + resourceOrigin + prmPath + '"' },
+    }),
+    trace("incoming-request", "GET", prmPath),
+    trace("outgoing-response", "GET", prmPath, {
+      statusCode: 200, body: { resource: resourceOrigin + "/mcp", authorization_servers: [issuer] },
+    }),
+    trace("incoming-auth-request", "GET", asPath),
+    trace("outgoing-auth-response", "GET", asPath, {
+      statusCode: 200,
+      body: {
+        issuer: metadataIssuer,
+        authorization_endpoint: issuer + "/mismatched-as/authorize",
+        token_endpoint: issuer + "/mismatched-as/token",
+        registration_endpoint: issuer + "/mismatched-as/register",
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code"],
+        token_endpoint_auth_methods_supported: ["none"],
+        code_challenge_methods_supported: ["S256"],
+        authorization_response_iss_parameter_supported: true,
+      },
+    }),
+    { id: config.rejectionVerdict, name: "Client validates metadata issuer", status: "SUCCESS", details: {
+      expectedIssuer: issuer, metadataIssuer, metadataRequested: true, metadataEndpointsUsed: false,
+      propertyReached: true, stopReason: "declined-poisoned-metadata",
+    } },
+  );
+}
 writeFileSync(join(output, "checks.json"), JSON.stringify(checks));
 if (config.mode === "invalid-check" && role === "client" && revision === config.versions[0]
     && scenario === "tools_call") {
@@ -187,13 +236,21 @@ const [url] = process.argv.slice(2);
 assert.equal(process.argv.length, 3);
 const scenario = process.env.MCP_CONFORMANCE_SCENARIO;
 assert.equal(url, "http://127.0.0.1:9/mcp");
-const oauth = ${JSON.stringify([...oauthScenarios, ...modernOAuthScenarios])}.includes(scenario);
-assert.equal(oauth ? "oauth" : "ordinary", profile);
 const revision = process.env.MCP_CONFORMANCE_PROTOCOL_VERSION;
+const rejection = scenario === ${JSON.stringify(rejectionScenario)} && revision === "2026-07-28";
+const oauth = rejection || ${JSON.stringify([...oauthScenarios, ...modernOAuthScenarios])}.includes(scenario);
+assert.equal(oauth ? "oauth" : "ordinary", profile);
 assert.ok(revision === "2025-11-25" || revision === "2026-07-28");
 const legacyFailureMode = mode === "failures" && revision === "2025-11-25"
   && ["tools_call", "auth/pre-registration"].includes(scenario);
-if (!legacyFailureMode || profile !== "oauth") {
+if (rejection) {
+  if (mode !== "rejection-invalid" || codec === "default") {
+    console.log("limb-client-expected-oauth-rejection " + JSON.stringify({
+      scenario, requestedProtocolVersion: revision,
+      error: mode === "rejection-invalid" ? "invalidCallback" : "invalidMetadata",
+    }));
+  }
+} else if (!legacyFailureMode || profile !== "oauth") {
   console.log(JSON.stringify({
     kind: "limb-client-negotiation", scenario, requestedProtocolVersion: revision,
     actualProtocolVersion: legacyFailureMode ? "2026-07-28" : revision,
@@ -286,7 +343,8 @@ async function session(t, mode = "valid", modernOAuth = false) {
   const lifecycle = join(root, "lifecycle");
   const inventories = Object.fromEntries(versions.map((revision) => [revision, {
     ...inventory,
-    client: modernOAuth && revision === versions[1] ? [...inventory.client, ...modernOAuthScenarios] : inventory.client,
+    client: mode.startsWith("rejection") ? ["tools_call", rejectionScenario]
+      : modernOAuth && revision === versions[1] ? [...inventory.client, ...modernOAuthScenarios] : inventory.client,
   }]));
   const frozen = Object.fromEntries(versions.map((revision) => {
     const { server, client } = inventories[revision];
@@ -308,7 +366,7 @@ async function session(t, mode = "valid", modernOAuth = false) {
       "",
     ].join("\n")];
   }));
-  const config = { mode, calls, inventory: inventories, versions, expected, frozen };
+  const config = { mode, calls, inventory: inventories, versions, expected, frozen, rejectionScenario, rejectionVerdict };
   const archive = async (path, source, options) => {
     await writeFile(join(root, path), source, options);
     return { path, sha256: digest(source) };
@@ -610,4 +668,52 @@ test("routes the four modern-only positive OAuth scenarios to the OAuth client f
       assert.equal(row.status, "passed");
     }
   }
+});
+
+test("qualifies only the modern early-rejection row without negotiated wire evidence", async (t) => {
+  const s = await session(t, "rejection");
+  await s.run(0);
+  const report = await readJSON(join(s.output, "report.json"));
+  const rows = report.matrix.filter(({ role }) => role === "client");
+  assert.equal(rows.length, 8);
+  for (const row of rows) {
+    const expectedRejection = row.scenario === rejectionScenario && row.revision === versions[1];
+    assert.equal(row.status, "passed");
+    assert.equal(row.wireRequired, !expectedRejection);
+    assert.equal(row.wireRevision, expectedRejection ? null : row.revision);
+    if (expectedRejection) assert.match(row.wireReason, /rejection|refus/i);
+  }
+});
+
+test("rejects wrong and absent markers even with a clean runner exit and stock success", async (t) => {
+  const s = await session(t, "rejection-invalid");
+  await s.run(1);
+  const report = await readJSON(join(s.output, "report.json"));
+  const isRejection = ({ revision, scenario }) => revision === versions[1] && scenario === rejectionScenario;
+  const metrics = await readJSON(join(s.output, "stock-metrics.json"));
+  const rows = report.matrix.filter(isRejection);
+  assert.equal(rows.length, codecs.length);
+  for (const row of rows) {
+    assert.ok(["failed", "unverified"].includes(row.status), JSON.stringify(row));
+    const stock = metrics.results.find((result) => isRejection(result) && result.codec === row.codec);
+    assert.equal(stock.exitCode, 0);
+    assert.equal(stock.stockPassed, true);
+    assert.equal(row.wireRevision, null);
+    assert.equal(row.checks.results.find(({ id }) => id === rejectionVerdict).status, "SUCCESS");
+  }
+  assert.ok(report.matrix.filter((row) => !isRejection(row)).every(({ status }) => status === "passed"));
+});
+
+test("requires the stock rejection output to match the observed fixture output byte for byte", async (t) => {
+  const s = await session(t, "rejection-stdout");
+  await s.run(1);
+  const report = await readJSON(join(s.output, "report.json"));
+  const isRejection = ({ revision, scenario }) => revision === versions[1] && scenario === rejectionScenario;
+  const rows = report.matrix.filter(isRejection);
+  assert.equal(rows.length, codecs.length);
+  for (const row of rows) {
+    assert.ok(["failed", "unverified"].includes(row.status), JSON.stringify(row));
+    assert.match(row.reason, /stdout/i);
+  }
+  assert.ok(report.matrix.filter((row) => !isRejection(row)).every(({ status }) => status === "passed"));
 });

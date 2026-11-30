@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { constants, accessSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const challengeScenario = 'scope-from-www-authenticate';
 const metadataScenario = 'scope-from-scopes-supported';
@@ -207,7 +207,7 @@ export function verifyChecks(checks, scenario, version, profile) {
   }
 }
 
-export function runStockChecks({ label: suite, versions, scenarios, verify, runnerDigest }) {
+export function runStockChecks({ label: suite, versions, scenarios, verify, verifyWithClientOutput, runnerDigest }) {
   const [runner, defaultClient, foundationClient, ...extraArgs] = process.argv.slice(2);
   assert.ok(runner && defaultClient && foundationClient && extraArgs.length === 0,
     `usage: ${suite}.mjs <stock runner entrypoint> <default client> <FoundationJSON client>`);
@@ -232,9 +232,18 @@ export function runStockChecks({ label: suite, versions, scenarios, verify, runn
         const cell = join(output, `${codec}-${version}-${scenario}`);
         mkdirSync(cell);
         // The stock runner parses the command as shell words.
-        symlinkSync(client, join(cell, 'client'));
+        let command = './client';
+        if (verifyWithClientOutput) {
+          symlinkSync(client, join(cell, 'fixture'));
+          symlinkSync(process.execPath, join(cell, 'node'));
+          const monitor = fileURLToPath(new URL('./required-matrix-client.mjs', import.meta.url));
+          symlinkSync(monitor, join(cell, 'client.mjs'));
+          command = `./node ./client.mjs ${version}`;
+        } else {
+          symlinkSync(client, join(cell, 'client'));
+        }
         const result = spawnSync(process.execPath, [
-          runnerPath, 'client', '--command', './client', '--scenario', `auth/${scenario}`,
+          runnerPath, 'client', '--command', command, '--scenario', `auth/${scenario}`,
           '--spec-version', version, '--output-dir', 'reports',
         ], { cwd: cell, encoding: 'utf8', timeout: 45_000, maxBuffer: 4 * 1024 * 1024 });
         writeFileSync(join(cell, 'runner.stdout'), result.stdout ?? '');
@@ -247,7 +256,18 @@ export function runStockChecks({ label: suite, versions, scenarios, verify, runn
           const reportDirectory = join(cell, 'reports', 'auth');
           const reports = readdirSync(reportDirectory).filter((name) => name.startsWith(`${scenario}-`));
           assert.equal(reports.length, 1, 'expected one fresh stock runner report');
-          verify(JSON.parse(readFileSync(join(reportDirectory, reports[0], 'checks.json'), 'utf8')), scenario, version);
+          const report = join(reportDirectory, reports[0]);
+          const checks = JSON.parse(readFileSync(join(report, 'checks.json'), 'utf8'));
+          if (verifyWithClientOutput) {
+            const receipt = JSON.parse(readFileSync(join(cell, 'fixture-process.json'), 'utf8'));
+            assert.deepEqual(receipt, { code: 0, signal: null },
+              `fixture did not exit cleanly: ${JSON.stringify(receipt)}`);
+            const stdout = readFileSync(join(report, 'stdout.txt'), 'utf8');
+            assert.equal(stdout, readFileSync(join(cell, 'fixture.stdout'), 'utf8'), 'stock stdout differs from fixture stdout');
+            verifyWithClientOutput(checks, stdout, scenario, version);
+          } else {
+            verify(checks, scenario, version);
+          }
           assert.equal(result.status, 0, `stock runner exited with status ${result.status}`);
           assert.match(result.stderr, /OVERALL: PASSED/, 'stock runner did not report a pass');
           console.log(`PASS ${label}`);

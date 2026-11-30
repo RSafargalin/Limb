@@ -43,6 +43,30 @@ private enum ModernPositiveScenario: String {
     }
 }
 
+private enum ModernRejectionScenario: String {
+    case resourceMismatch = "auth/resource-mismatch"
+    case metadataIssuerMismatch = "auth/metadata-issuer-mismatch"
+    case missingIssuer = "auth/iss-supported-missing"
+    case wrongIssuer = "auth/iss-wrong-issuer"
+    case unexpectedIssuer = "auth/iss-unexpected"
+    case normalizedIssuer = "auth/iss-normalized"
+
+    var expectedError: OAuthError {
+        switch self {
+        case .resourceMismatch, .metadataIssuerMismatch: .invalidMetadata
+        case .missingIssuer, .wrongIssuer, .unexpectedIssuer, .normalizedIssuer: .invalidCallback
+        }
+    }
+
+    func report(requestedRevision: String) throws {
+        let error = expectedError == .invalidMetadata ? "invalidMetadata" : "invalidCallback"
+        let marker = try JSONEncoder().encode([
+            "scenario": rawValue, "requestedProtocolVersion": requestedRevision, "error": error,
+        ])
+        print("limb-client-expected-oauth-rejection \(String(decoding: marker, as: UTF8.self))")
+    }
+}
+
 private actor FixtureDynamicRegistration {
     private struct Response: Decodable {
         let clientID: String
@@ -398,6 +422,7 @@ private enum OAuthConformanceAdapter {
         guard let scenario = env["MCP_CONFORMANCE_SCENARIO"] else { throw AdapterFailure.unsupportedScenario }
         let discovery = FixtureDiscovery(rawValue: scenario) ?? .standard
         let modernPositive = ModernPositiveScenario(rawValue: scenario)
+        let modernRejection = ModernRejectionScenario(rawValue: scenario)
         let dynamicRegistration: FixtureDynamicRegistration?
         let usesPublicRegistration: Bool
         let scopeObservations: FixtureScopeObservations?
@@ -440,13 +465,18 @@ private enum OAuthConformanceAdapter {
             dynamicRegistration = FixtureDynamicRegistration(method: .publicClient, acceptsGenericPublicResponse: true)
             usesPublicRegistration = false
             scopeObservations = nil
+        case _ where modernRejection != nil:
+            dynamicRegistration = FixtureDynamicRegistration(method: .publicClient, acceptsGenericPublicResponse: true)
+            usesPublicRegistration = false
+            scopeObservations = nil
         default:
             throw AdapterFailure.unsupportedScenario
         }
         let profile: OAuthProfile
         let legacy: ProtocolVersion?
-        switch env["MCP_CONFORMANCE_PROTOCOL_VERSION"] {
-        case "2025-11-25" where modernPositive == nil:
+        let requestedRevision = env["MCP_CONFORMANCE_PROTOCOL_VERSION"] ?? ""
+        switch requestedRevision {
+        case "2025-11-25" where modernPositive == nil && modernRejection == nil:
             profile = .r2025_11_25
             legacy = .v2025_11_25
         case "2026-07-28":
@@ -470,7 +500,8 @@ private enum OAuthConformanceAdapter {
         let preregistration: RunnerRegistration?
         if scenario != "auth/pre-registration" {
             issuer = try await discoverFixtureIssuer(
-                resource: resource, url: url, resourceOrigin: resourceOrigin, path: discovery.resourceMetadataPath
+                matchingResource: modernRejection == .resourceMismatch ? nil : resource,
+                url: url, resourceOrigin: resourceOrigin, path: discovery.resourceMetadataPath
             )
             preregistration = nil
         } else {
@@ -540,10 +571,12 @@ private enum OAuthConformanceAdapter {
         options.authorizationCoordinator = coordinator
         options.authorizationProfile = profile
         do {
-            if let scopeObservations {
+            if let modernRejection {
+                try await exerciseRejection(url, options: options, coordinator: coordinator, scenario: modernRejection)
+            } else if let scopeObservations {
                 try await exerciseScope(
                     url, options: options, coordinator: coordinator, scenario: scenario,
-                    expectedRevision: env["MCP_CONFORMANCE_PROTOCOL_VERSION"] ?? "", observations: scopeObservations
+                    expectedRevision: requestedRevision, observations: scopeObservations
                 )
             } else {
                 try await connectAndCall(
@@ -555,12 +588,13 @@ private enum OAuthConformanceAdapter {
             throw error
         }
         await coordinator.close()
+        try modernRejection?.report(requestedRevision: requestedRevision)
     }
 
     // Pin the runner's assigned issuer origin before the real MCP challenge.
     // This setup read does not feed metadata documents into the SDK.
     private static func discoverFixtureIssuer(
-        resource: String, url: URL, resourceOrigin: FixtureOrigin, path: String
+        matchingResource: String?, url: URL, resourceOrigin: FixtureOrigin, path: String
     ) async throws -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.percentEncodedPath == "/mcp"
@@ -581,7 +615,8 @@ private enum OAuthConformanceAdapter {
             guard response.status.code == 200 else { throw AdapterFailure.invalidRunnerInput }
             let body = try await response.body.collect(upTo: 64 * 1024)
             let metadata = try JSONDecoder().decode(RunnerResourceMetadata.self, from: Data(body.readableBytesView))
-            guard metadata.resource.utf8.elementsEqual(resource.utf8),
+            // The resource-mismatch fixture pins only the issuer and leaves resource validation to the SDK.
+            guard matchingResource.map({ metadata.resource.utf8.elementsEqual($0.utf8) }) != false,
                   metadata.authorizationServers.count == 1, let value = metadata.authorizationServers.first
             else { throw AdapterFailure.invalidRunnerInput }
             issuer = value
@@ -707,21 +742,38 @@ private enum OAuthConformanceAdapter {
         print("Scope retry limit stopped after three protected operation visits and three authorization requests with HTTP 403")
     }
 
-    private static func connectAndCall(
-        _ url: URL, options: HTTPClientOptions, coordinator: HTTPAuthorizationCoordinator, scopes: Set<String>?
-    ) async throws {
-        let failure: HTTPAuthorizationFailure
+    private static func requireChallenge(_ url: URL, options: HTTPClientOptions) async throws -> HTTPAuthorizationFailure {
         do {
             let anonymous = try await Client.connect(http: .init(url), options: options)
             await anonymous.close()
             throw AdapterFailure.unexpectedAnonymousSuccess
         } catch let challenge as HTTPAuthorizationFailure where challenge.status == 401 {
-            failure = challenge
+            return challenge
         } catch let failure as AdapterFailure {
             throw failure
         } catch {
             throw AdapterFailure.unexpectedChallenge
         }
+    }
+
+    private static func exerciseRejection(
+        _ url: URL, options: HTTPClientOptions, coordinator: HTTPAuthorizationCoordinator, scenario: ModernRejectionScenario
+    ) async throws {
+        let challenge = try await requireChallenge(url, options: options)
+        do {
+            _ = try await coordinator.authorize(
+                challenge, selector: nil, action: .authorize(scopes: nil), deadline: .now + .seconds(15)
+            )
+        } catch let error as OAuthError where error == scenario.expectedError {
+            return
+        }
+        throw AdapterFailure.authorizationFailure
+    }
+
+    private static func connectAndCall(
+        _ url: URL, options: HTTPClientOptions, coordinator: HTTPAuthorizationCoordinator, scopes: Set<String>?
+    ) async throws {
+        let failure = try await requireChallenge(url, options: options)
         do {
             _ = try await coordinator.authorize(
                 failure, selector: nil, action: .authorize(scopes: scopes), deadline: .now + .seconds(15)
