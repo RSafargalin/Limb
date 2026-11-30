@@ -31,7 +31,7 @@ function checkRegistration(body) {
   return uri;
 }
 
-export function verifyStock(checks, stdout, method, revision) {
+export function stockTrace(checks) {
   let cursor = -1;
   function next(description, predicate) {
     cursor = checks.findIndex((check, index) => index > cursor && predicate(check));
@@ -44,6 +44,16 @@ export function verifyStock(checks, stdout, method, revision) {
   const authResponse = (verb, path, status) => next(`${verb} ${path} response ${status}`, (check) =>
     at('outgoing-auth-response', verb, path)(check) && check.details.statusCode === status);
 
+  return {
+    next, at, authRequest, authResponse,
+    get cursor() { return cursor; },
+    set cursor(value) { cursor = value; },
+  };
+}
+
+export function verifyStock(checks, stdout, method, revision) {
+  const trace = stockTrace(checks);
+  const { next, at, authRequest, authResponse } = trace;
   const draft = revision === '2026-07-28';
   const handshake = draft ? 'server/discover' : 'initialize';
   const challenge = next('401 Bearer challenge during MCP handshake', (check) =>
@@ -112,16 +122,23 @@ export function verifyStock(checks, stdout, method, revision) {
   assert.equal(bearer.token_type, 'Bearer');
   assert.ok(bearer.access_token, 'missing Bearer token');
 
+  verifyProtectedMCP(checks, trace, stdout, scenarioFor(method), revision, bearer);
+}
+
+export function verifyProtectedMCP(checks, trace, stdout, scenario, revision, bearer) {
+  const { next, at } = trace;
+  const draft = revision === '2026-07-28';
+  const handshake = draft ? 'server/discover' : 'initialize';
   for (const mcpMethod of [handshake, 'tools/list', 'tools/call']) {
     const request = next(`protected ${mcpMethod} request`, (check) =>
       at('incoming-request', 'POST', '/mcp')(check) && check.details.mcpMethod === mcpMethod).body;
     assert.equal(request.jsonrpc, '2.0');
     assert.ok(draft ? request.params?._meta?.[protocolKey] === revision :
       mcpMethod !== 'initialize' || request.params?.protocolVersion === revision, 'wrong MCP request revision');
-    const accepted = checks[cursor + 1];
+    const accepted = checks[trace.cursor + 1];
     assert.ok(accepted?.id === 'valid-bearer-token' && accepted.status === 'SUCCESS' &&
       accepted.details?.token === `${bearer.access_token.slice(0, 15)}...`, `missing Bearer verdict on ${mcpMethod}`);
-    const response = checks[cursor + 2];
+    const response = checks[trace.cursor + 2];
     assert.ok(response && at('outgoing-response', 'POST', '/mcp')(response) &&
       response.details.mcpMethod === mcpMethod && response.details.statusCode === 200,
     `missing successful ${mcpMethod} response`);
@@ -143,7 +160,7 @@ export function verifyStock(checks, stdout, method, revision) {
           'tool did not return expected content');
         break;
     }
-    cursor += 2;
+    trace.cursor += 2;
   }
   if (draft) {
     assert.ok(!checks.some((check) => check.id === 'incoming-request' &&
@@ -159,33 +176,33 @@ export function verifyStock(checks, stdout, method, revision) {
     }
   });
   assert.ok(negotiated.length > 0 && negotiated.every((receipt) =>
-    receipt.scenario === scenarioFor(method) && receipt.requestedProtocolVersion === revision &&
+    receipt.scenario === scenario && receipt.requestedProtocolVersion === revision &&
     receipt.actualProtocolVersion === revision), 'missing or mismatched client negotiation receipt');
 }
 
-function run() {
+export function runStockMatrix({ name, cases, scenarioFor, verify, nodeArguments = [] }) {
   const [runner, defaultClient, foundationClient, outputDirectory, ...extra] = process.argv.slice(2);
   assert.ok(runner && defaultClient && foundationClient && extra.length === 0,
-    'usage: auth-token-endpoint.mjs <runner> <default client> <FoundationJSON client> [new output directory]');
+    `usage: ${name}.mjs <runner> <default client> <FoundationJSON client> [new output directory]`);
   const runnerPath = resolve(runner);
   const clients = [['default', resolve(defaultClient)], ['FoundationJSON', resolve(foundationClient)]];
   for (const [, client] of clients) accessSync(client, constants.X_OK);
   assert.equal(createHash('sha256').update(readFileSync(runnerPath)).digest('hex'), runnerSHA);
-  const output = outputDirectory ? resolve(outputDirectory) : mkdtempSync(join(tmpdir(), 'limb-auth-token-endpoint-'));
+  const output = outputDirectory ? resolve(outputDirectory) : mkdtempSync(join(tmpdir(), `limb-${name}-`));
   if (outputDirectory) mkdirSync(output, { mode: 0o700 });
   console.log(`Private stock runner reports: ${output}`);
 
   for (const [codec, client] of clients) {
     for (const revision of revisions) {
-      for (const method of authMethods) {
-        const scenario = scenarioFor(method);
+      for (const testCase of cases) {
+        const scenario = scenarioFor(testCase);
         const scenarioName = scenario.split('/')[1];
         const label = `${codec} / ${revision} / ${scenario}`;
         const cell = join(output, `${codec}-${revision}-${scenarioName}`);
         mkdirSync(cell);
         symlinkSync(client, join(cell, 'client'));
         const result = spawnSync(process.execPath, [
-          runnerPath, 'client', '--command', './client', '--scenario', scenario,
+          ...nodeArguments, runnerPath, 'client', '--command', './client', '--scenario', scenario,
           '--spec-version', revision, '--output-dir', 'reports',
         ], { cwd: cell, encoding: 'utf8', timeout: 45_000, maxBuffer: 4 * 1024 * 1024 });
         writeFileSync(join(cell, 'runner.stdout'), result.stdout ?? '');
@@ -199,8 +216,8 @@ function run() {
           const reports = readdirSync(reportDirectory).filter((name) => name.startsWith(`${scenarioName}-`));
           assert.equal(reports.length, 1, 'expected a fresh stock report');
           const report = join(reportDirectory, reports[0]);
-          verifyStock(JSON.parse(readFileSync(join(report, 'checks.json'), 'utf8')),
-            readFileSync(join(report, 'stdout.txt'), 'utf8'), method, revision);
+          verify(JSON.parse(readFileSync(join(report, 'checks.json'), 'utf8')),
+            readFileSync(join(report, 'stdout.txt'), 'utf8'), testCase, revision, cell);
           assert.equal(result.status, 0, 'stock runner failed');
           assert.ok(/OVERALL: PASSED/.test(result.stderr), 'stock runner did not report a pass');
           console.log(`PASS ${label}`);
@@ -213,4 +230,6 @@ function run() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) run();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runStockMatrix({ name: 'auth-token-endpoint', cases: authMethods, scenarioFor, verify: verifyStock });
+}

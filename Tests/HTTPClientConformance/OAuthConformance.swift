@@ -36,7 +36,7 @@ private actor FixtureDynamicRegistration {
     private struct Response: Decodable {
         let clientID: String
         let clientSecret: String?
-        let authenticationMethod: String
+        let authenticationMethod: String?
         let redirectURIs: [String]?
 
         enum CodingKeys: String, CodingKey {
@@ -51,24 +51,30 @@ private actor FixtureDynamicRegistration {
             clientID = try fields.decode(String.self, forKey: .clientID)
             clientSecret = fields.contains(.clientSecret)
                 ? try fields.decode(String.self, forKey: .clientSecret) : nil
-            authenticationMethod = try fields.decode(String.self, forKey: .authenticationMethod)
+            authenticationMethod = fields.contains(.authenticationMethod)
+                ? try fields.decode(String.self, forKey: .authenticationMethod) : nil
             redirectURIs = fields.contains(.redirectURIs)
                 ? try fields.decode([String].self, forKey: .redirectURIs) : nil
         }
     }
 
     private let method: FixtureAuthenticationMethod
+    private let acceptsGenericPublicResponse: Bool
     private var endpoint: URL?
 
-    init(method: FixtureAuthenticationMethod) {
+    init(method: FixtureAuthenticationMethod, acceptsGenericPublicResponse: Bool = false) {
         self.method = method
+        self.acceptsGenericPublicResponse = acceptsGenericPublicResponse
     }
 
-    func select(_ candidate: OAuthAuthorityCandidate, origin: FixtureOrigin) throws {
+    func select(
+        _ candidate: OAuthAuthorityCandidate, origin: FixtureOrigin, expectedPath: String?
+    ) throws {
         guard candidate.isAvailable, let uri = candidate.registrationEndpoint,
               let url = URL(string: uri), origin.matches(url),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              components.percentEncodedPath.hasPrefix("/"), components.percentEncodedQuery == nil
+              components.percentEncodedPath.hasPrefix("/"), components.percentEncodedQuery == nil,
+              expectedPath.map({ $0 == components.percentEncodedPath }) != false
         else { throw AdapterFailure.unexpectedAuthority }
         endpoint = url
     }
@@ -112,7 +118,9 @@ private actor FixtureDynamicRegistration {
         }
         try await http.shutdown()
         try Task.checkCancellation()
-        guard deadline > .now, response.authenticationMethod == method.rawValue,
+        let genericPublicResponse = acceptsGenericPublicResponse && method == .publicClient
+            && response.authenticationMethod == nil
+        guard deadline > .now, response.authenticationMethod == method.rawValue || genericPublicResponse,
               response.redirectURIs.map({ $0 == [callback.absoluteString] }) != false
         else { throw AdapterFailure.invalidRegistration }
 
@@ -122,7 +130,7 @@ private actor FixtureDynamicRegistration {
             authentication = .clientSecretBasic(try Secret(secret))
         case (.post, let secret?):
             authentication = .clientSecretPost(try Secret(secret))
-        case (.publicClient, nil):
+        case (.publicClient, _) where genericPublicResponse || response.clientSecret == nil:
             authentication = .none
         default:
             throw AdapterFailure.invalidRegistration
@@ -135,6 +143,68 @@ private actor FixtureDynamicRegistration {
 }
 
 private let protectedResourceMetadataPath = "/.well-known/oauth-protected-resource/mcp"
+
+private enum FixtureDiscovery: String, Sendable {
+    case standard
+    case metadataDefault = "auth/metadata-default"
+    case metadataVar1 = "auth/metadata-var1"
+    case metadataVar2 = "auth/metadata-var2"
+    case metadataVar3 = "auth/metadata-var3"
+
+    private static let rootResourceMetadata = "/.well-known/oauth-protected-resource"
+    private static let rootAuthorizationMetadata = "/.well-known/oauth-authorization-server"
+    private static let rootOpenIDConfiguration = "/.well-known/openid-configuration"
+
+    var resourceMetadataPath: String {
+        switch self {
+        case .metadataVar2: Self.rootResourceMetadata
+        case .metadataVar3: "/custom/metadata/location.json"
+        default: protectedResourceMetadataPath
+        }
+    }
+
+    var routePrefix: String {
+        switch self {
+        case .metadataVar2, .metadataVar3: "/tenant1"
+        default: ""
+        }
+    }
+
+    var authorityMetadataPaths: [String] {
+        let rfc8414 = Self.rootAuthorizationMetadata + routePrefix
+        return switch self {
+        case .metadataVar1: [rfc8414, Self.rootOpenIDConfiguration]
+        case .metadataVar3: [rfc8414, Self.rootOpenIDConfiguration + routePrefix, routePrefix + Self.rootOpenIDConfiguration]
+        default: [rfc8414]
+        }
+    }
+
+    func trustsResourceMetadata(
+        path: String, provenance: OAuthDiscoveryProvenance, endpoint: String, resource: String
+    ) -> Bool {
+        switch (self, provenance) {
+        case (.standard, .challenge(let identifier)), (.standard, .wellKnown(let identifier)),
+             (.metadataDefault, .challenge(let identifier)), (.metadataVar3, .challenge(let identifier)),
+             (.metadataVar1, .wellKnown(let identifier)):
+            return identifier == endpoint && path == resourceMetadataPath
+        case (.metadataVar2, .wellKnown(let identifier)):
+            return (identifier == endpoint && path == protectedResourceMetadataPath)
+                || (identifier == resource && path == resourceMetadataPath)
+        default:
+            return false
+        }
+    }
+
+    func validatesCandidate(
+        _ candidate: OAuthAuthorityCandidate, issuer: String, endpoint: String, resource: String
+    ) -> Bool {
+        guard candidate.authority == .issuer(issuer),
+              case .authorityMetadata(let expectedIdentifier) = candidate.provenance,
+              expectedIdentifier == issuer, let provenance = candidate.resourceProvenance
+        else { return false }
+        return trustsResourceMetadata(path: resourceMetadataPath, provenance: provenance, endpoint: endpoint, resource: resource)
+    }
+}
 
 private struct RunnerResourceMetadata: Decodable {
     let resource: String
@@ -182,6 +252,8 @@ private actor FixtureScopeObservations {
 
 private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     let endpoint: String
+    let resource: String
+    let discovery: FixtureDiscovery
     let resourceOrigin: FixtureOrigin
     let issuerOrigin: FixtureOrigin
     let issuer: String
@@ -194,12 +266,17 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         resource: String, profile: OAuthProfile, candidates: [OAuthAuthorityCandidate],
         deadline: ContinuousClock.Instant
     ) async throws -> OAuthAuthority {
-        guard resource == endpoint, candidates.count == 1 else { throw AdapterFailure.unexpectedAuthority }
+        guard resource == self.resource, candidates.count == 1 else { throw AdapterFailure.unexpectedAuthority }
         if let dynamicRegistration {
-            guard let candidate = candidates.first, candidate.authority == .issuer(issuer) else {
+            guard let candidate = candidates.first,
+                  discovery.validatesCandidate(candidate, issuer: issuer, endpoint: endpoint, resource: resource)
+            else {
                 throw AdapterFailure.unexpectedAuthority
             }
-            try await dynamicRegistration.select(candidate, origin: issuerOrigin)
+            try await dynamicRegistration.select(
+                candidate, origin: issuerOrigin,
+                expectedPath: discovery == .standard ? nil : discovery.routePrefix + "/register"
+            )
         }
         return .issuer(issuer)
     }
@@ -228,10 +305,13 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         switch purpose {
         case .protectedResourceMetadata:
             return resourceOrigin.matches(destination) && resourceOrigin.matches(url)
-                && destination.pathAndQuery == protectedResourceMetadataPath
+                && discovery.trustsResourceMetadata(
+                    path: destination.pathAndQuery, provenance: provenance, endpoint: endpoint, resource: resource
+                )
         case .authorizationServerMetadata:
+            guard case .authorityMetadata(let identifier) = provenance, identifier == issuer else { return false }
             return expectedAuthority == issuer && issuerOrigin.matches(destination) && issuerOrigin.matches(url)
-                && destination.pathAndQuery == "/.well-known/oauth-authorization-server"
+                && discovery.authorityMetadataPaths.contains(destination.pathAndQuery)
         default:
             return false
         }
@@ -245,15 +325,18 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
               issuerOrigin.matches(destination), issuerOrigin.matches(url)
         else { return false }
         switch purpose {
-        case .authorization: return url.path == "/authorize"
-        case .token: return destination.pathAndQuery == "/token"
+        case .authorization:
+            return URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
+                == discovery.routePrefix + "/authorize"
+        case .token: return destination.pathAndQuery == discovery.routePrefix + "/token"
         default: return false
         }
     }
 
     func authorize(url: URL, redirectURI: URL, deadline: ContinuousClock.Instant) async throws -> URL {
         guard deadline > .now, redirectURI == callback, issuerOrigin.matches(url),
-              url.path == "/authorize"
+              URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
+                == discovery.routePrefix + "/authorize"
         else { throw AdapterFailure.browserFailure }
         var configuration = HTTPClient.Configuration(redirectConfiguration: .disallow)
         if issuerOrigin.host == "localhost" {
@@ -291,6 +374,7 @@ private enum OAuthConformanceAdapter {
     static func run() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let scenario = env["MCP_CONFORMANCE_SCENARIO"] else { throw AdapterFailure.unsupportedScenario }
+        let discovery = FixtureDiscovery(rawValue: scenario) ?? .standard
         let dynamicRegistration: FixtureDynamicRegistration?
         let usesPublicRegistration: Bool
         let scopeObservations: FixtureScopeObservations?
@@ -319,6 +403,11 @@ private enum OAuthConformanceAdapter {
             dynamicRegistration = FixtureDynamicRegistration(method: .publicClient)
             usesPublicRegistration = false
             scopeObservations = nil
+        case FixtureDiscovery.metadataDefault.rawValue, FixtureDiscovery.metadataVar1.rawValue,
+             FixtureDiscovery.metadataVar2.rawValue, FixtureDiscovery.metadataVar3.rawValue:
+            dynamicRegistration = FixtureDynamicRegistration(method: .publicClient, acceptsGenericPublicResponse: true)
+            usesPublicRegistration = false
+            scopeObservations = nil
         default:
             throw AdapterFailure.unsupportedScenario
         }
@@ -337,15 +426,20 @@ private enum OAuthConformanceAdapter {
 
         guard CommandLine.arguments.count == 2,
               let endpoint = CommandLine.arguments.last,
-              let url = URL(string: endpoint), url.path == "/mcp", url.query == nil,
+              let url = URL(string: endpoint),
+              let endpointComponents = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              endpointComponents.percentEncodedPath == "/mcp", endpointComponents.percentEncodedQuery == nil,
               let resourceOrigin = FixtureOrigin(url),
               let callback = URL(string: "http://127.0.0.1:8765/callback")
         else { throw AdapterFailure.invalidRunnerInput }
 
+        let resource = discovery == .metadataVar2 ? String(endpoint.dropLast("/mcp".count)) : endpoint
         let issuer: String
         let preregistration: RunnerRegistration?
         if scenario != "auth/pre-registration" {
-            issuer = try await discoverFixtureIssuer(endpoint: endpoint, url: url, resourceOrigin: resourceOrigin)
+            issuer = try await discoverFixtureIssuer(
+                resource: resource, url: url, resourceOrigin: resourceOrigin, path: discovery.resourceMetadataPath
+            )
             preregistration = nil
         } else {
             guard let context = env["MCP_CONFORMANCE_CONTEXT"],
@@ -354,7 +448,9 @@ private enum OAuthConformanceAdapter {
             issuer = fixture.issuer
             preregistration = fixture
         }
-        guard let issuerURL = URL(string: issuer), issuerURL.path.isEmpty, issuerURL.query == nil,
+        guard let issuerURL = URL(string: issuer),
+              let issuerComponents = URLComponents(url: issuerURL, resolvingAgainstBaseURL: false),
+              issuerComponents.percentEncodedPath == discovery.routePrefix, issuerComponents.percentEncodedQuery == nil,
               let issuerOrigin = FixtureOrigin(issuerURL)
         else { throw AdapterFailure.invalidRunnerInput }
 
@@ -390,17 +486,17 @@ private enum OAuthConformanceAdapter {
         let settings: OAuthProviderSettings
         if let clientMetadataDocument {
             settings = try OAuthProviderSettings(
-                endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
+                endpoint: endpoint, resourceIdentifier: resource, profile: profile,
                 accountKey: "conformance-local", timeout: .seconds(15), clientMetadataDocument: clientMetadataDocument
             )
         } else {
             settings = try OAuthProviderSettings(
-                endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
+                endpoint: endpoint, resourceIdentifier: resource, profile: profile,
                 accountKey: "conformance-local", timeout: .seconds(15)
             )
         }
         let host = FixtureHost(
-            endpoint: endpoint, resourceOrigin: resourceOrigin, issuerOrigin: issuerOrigin,
+            endpoint: endpoint, resource: resource, discovery: discovery, resourceOrigin: resourceOrigin, issuerOrigin: issuerOrigin,
             issuer: issuer, registeredClient: registration, dynamicRegistration: dynamicRegistration,
             callback: callback, scopeObservations: scopeObservations
         )
@@ -426,15 +522,15 @@ private enum OAuthConformanceAdapter {
         await coordinator.close()
     }
 
-    // The CIMD and scope scenarios supply only the resource URL. Pin the single local issuer
-    // before constructing the fixture's origin policy. The SDK still performs discovery.
+    // Pin the runner's assigned issuer origin before the real MCP challenge.
+    // This setup read does not feed metadata documents into the SDK.
     private static func discoverFixtureIssuer(
-        endpoint: String, url: URL, resourceOrigin: FixtureOrigin
+        resource: String, url: URL, resourceOrigin: FixtureOrigin, path: String
     ) async throws -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.percentEncodedPath == "/mcp"
         else { throw AdapterFailure.invalidRunnerInput }
-        components.path = protectedResourceMetadataPath
+        components.path = path
         guard let metadataURL = components.url, resourceOrigin.matches(metadataURL)
         else { throw AdapterFailure.invalidRunnerInput }
 
@@ -450,7 +546,7 @@ private enum OAuthConformanceAdapter {
             guard response.status.code == 200 else { throw AdapterFailure.invalidRunnerInput }
             let body = try await response.body.collect(upTo: 64 * 1024)
             let metadata = try JSONDecoder().decode(RunnerResourceMetadata.self, from: Data(body.readableBytesView))
-            guard metadata.resource.utf8.elementsEqual(endpoint.utf8),
+            guard metadata.resource.utf8.elementsEqual(resource.utf8),
                   metadata.authorizationServers.count == 1, let value = metadata.authorizationServers.first
             else { throw AdapterFailure.invalidRunnerInput }
             issuer = value

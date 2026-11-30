@@ -22,10 +22,14 @@ const oauthScenarios = [
   "auth/token-endpoint-auth-basic",
   "auth/token-endpoint-auth-post",
   "auth/token-endpoint-auth-none",
+  "auth/metadata-default",
+  "auth/metadata-var1",
+  "auth/metadata-var2",
+  "auth/metadata-var3",
 ];
 const inventory = {
   server: ["tools-list", "dns-rebinding-protection"],
-  client: ["tools_call", ...oauthScenarios, "auth/metadata-default"],
+  client: ["tools_call", ...oauthScenarios, "auth/metadata-issuer-mismatch"],
 };
 const expected = { id: "test", name: "expected success" };
 const commit = "ab".repeat(20);
