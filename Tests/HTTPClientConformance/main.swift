@@ -40,7 +40,7 @@ private enum BackgroundInteropObservation: Sendable {
 
 private func exerciseRMCPBackground(_ client: Client, names: Set<String>) async throws {
     try check(names.isSuperset(of: ["trigger", "foreground"]), "RMCP background tools missing")
-    let handle = try await client.backgroundEvents()
+    let handle = try await client.backgroundEvents(readyBy: .now + .seconds(5))
     do {
         try await checkTool(client, "trigger", text: "scheduled")
         try await withThrowingTaskGroup(of: BackgroundInteropObservation.self) { group in
@@ -77,8 +77,8 @@ private func exerciseRMCPBackground(_ client: Client, names: Set<String>) async 
 
 private func exerciseElicitationDefaults(_ client: Client) async throws {
     // This mock sends server-initiated elicitation on the standalone GET stream.
-    // Open it before the discovery request so the server can establish that channel.
-    let background = try await client.backgroundEvents()
+    // Wait for the server to establish that channel before discovery.
+    let background = try await client.backgroundEvents(readyBy: .now + .seconds(5))
     do {
         let tools = try await client.listTools(options: requestOptions)
         let names = Set(tools.value.items.map(\.name))

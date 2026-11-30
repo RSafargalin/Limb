@@ -117,10 +117,17 @@ actor LegacyHTTPClientTransport: ClientLegacySubscriptionTransport {
         var cancellationHandled = false
     }
 
+    private struct RawBackgroundReadiness {
+        let deadline: ContinuousClock.Instant
+        let signal: AsyncThrowingStream<Void, any Error>.Continuation
+        let timer: Task<Void, Never>
+    }
+
     private struct RawBackground {
         let token: HTTPBackgroundToken
         let events: HTTPBackgroundStream.Continuation
         let admission: ClientTransportAdmission
+        var readiness: RawBackgroundReadiness?
     }
 
     private struct Background {
@@ -175,8 +182,45 @@ actor LegacyHTTPClientTransport: ClientLegacySubscriptionTransport {
     func openBackground(
         owner: Client, target: ClientTransportTarget, bufferSize: Int
     ) throws -> HTTPBackgroundEvents {
+        let (token, stream) = try reserveBackground(owner: owner, target: target, bufferSize: bufferSize)
+        return HTTPBackgroundEvents(owner: owner, transport: self, token: token, stream: stream)
+    }
+
+    func openBackground(
+        owner: Client, target: ClientTransportTarget, bufferSize: Int, readyBy deadline: ContinuousClock.Instant
+    ) async throws -> HTTPBackgroundEvents {
+        let (token, stream) = try reserveBackground(
+            owner: owner, target: target, bufferSize: bufferSize, readyBy: deadline)
+        do {
+            if background?.ready == true {
+                guard ContinuousClock.now < deadline else { throw HTTPBackgroundEventsError.timedOut }
+            } else {
+                let (ready, signal) = AsyncThrowingStream<Void, any Error>.makeStream()
+                let timer = Task {
+                    do {
+                        try await ContinuousClock().sleep(until: deadline)
+                        finishRawReadiness(token, error: HTTPBackgroundEventsError.timedOut)
+                    } catch {}
+                }
+                background?.raw?.readiness = RawBackgroundReadiness(deadline: deadline, signal: signal, timer: timer)
+                var iterator = ready.makeAsyncIterator()
+                _ = try await iterator.next(isolation: self)
+            }
+            try Task.checkCancellation()
+            return HTTPBackgroundEvents(owner: owner, transport: self, token: token, stream: stream)
+        } catch {
+            detachRaw(token)
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    private func reserveBackground(
+        owner: Client, target: ClientTransportTarget, bufferSize: Int, readyBy deadline: ContinuousClock.Instant? = nil
+    ) throws -> (HTTPBackgroundToken, HTTPBackgroundStream) {
         try checkBackgroundAdmission(target)
         try owner.transportAdmission.check()
+        if let deadline, ContinuousClock.now >= deadline { throw HTTPBackgroundEventsError.timedOut }
         guard background?.raw == nil, background?.ending != true else {
             throw HTTPBackgroundEventsError.alreadyListening
         }
@@ -184,7 +228,7 @@ actor LegacyHTTPClientTransport: ClientLegacySubscriptionTransport {
         let (stream, events) = HTTPBackgroundStream.makeStream(bufferingPolicy: .bufferingOldest(bufferSize))
         let token = HTTPBackgroundToken()
         background?.raw = RawBackground(token: token, events: events, admission: owner.transportAdmission)
-        return HTTPBackgroundEvents(owner: owner, transport: self, token: token, stream: stream)
+        return (token, stream)
     }
 
     func attachSubscriptionBackground(
@@ -281,6 +325,9 @@ actor LegacyHTTPClientTransport: ClientLegacySubscriptionTransport {
         if !background.ready {
             let markReady = {
                 self.background?.ready = true
+                if let raw = background.raw {
+                    self.finishRawReadiness(raw.token, error: nil)
+                }
                 return false
             }
             _ = recovery?.admit(markReady) ?? markReady()
@@ -293,7 +340,7 @@ actor LegacyHTTPClientTransport: ClientLegacySubscriptionTransport {
         guard let background, background.token === token else { return }
         self.background?.ending = true
         if isLive {
-            background.raw?.events.finish(throwing: error)
+            finishRawEvents(error: error)
             await target.finishBackgroundSubscriptions(
                 Array(background.typed), error, error ?? HTTPBackgroundEventsError.unavailable)
         } else {
@@ -328,9 +375,23 @@ actor LegacyHTTPClientTransport: ClientLegacySubscriptionTransport {
         return rawAccepted || accepted
     }
 
-    private func detachRaw(_ token: HTTPBackgroundToken, error: (any Error)? = nil) {
-        guard let background, let raw = background.raw, raw.token === token else { return }
+    private func finishRawReadiness(_ token: HTTPBackgroundToken, error: (any Error)?) {
+        guard let raw = background?.raw, raw.token === token, let readiness = raw.readiness else { return }
+        let terminal = ContinuousClock.now < readiness.deadline ? error : HTTPBackgroundEventsError.timedOut
+        background?.raw?.readiness = nil
+        readiness.timer.cancel()
+        readiness.signal.finish(throwing: terminal)
+    }
+
+    private func finishRawEvents(error: (any Error)?) {
+        guard let raw = background?.raw else { return }
+        finishRawReadiness(raw.token, error: error ?? HTTPBackgroundEventsError.unavailable)
         raw.events.finish(throwing: error)
+    }
+
+    private func detachRaw(_ token: HTTPBackgroundToken, error: (any Error)? = nil) {
+        guard let background, background.raw?.token === token else { return }
+        finishRawEvents(error: error)
         if background.typed.isEmpty {
             cancelBackgroundIfUnowned(ignoringRaw: true)
         } else if !background.ending {
@@ -509,7 +570,7 @@ actor LegacyHTTPClientTransport: ClientLegacySubscriptionTransport {
         loss = Task { await receive(event) }
         retireReverseGeneration()
         background?.ending = true
-        background?.raw?.events.finish(throwing: HTTPBackgroundEventsError.sessionExpired)
+        finishRawEvents(error: HTTPBackgroundEventsError.sessionExpired)
         background?.worker.cancel()
         for exchange in exchanges.values { exchange.task.cancel() }
         for control in controls.values { control.cancel() }
@@ -518,7 +579,7 @@ actor LegacyHTTPClientTransport: ClientLegacySubscriptionTransport {
     func close() async {
         if let shutdown { await shutdown.value; return }
         background?.ending = true
-        background?.raw?.events.finish()
+        finishRawEvents(error: nil)
         retireReverseGeneration()
         let workers = exchanges.values.map(\.task) + Array(controls.values) + [background?.worker].compactMap { $0 }
         for worker in workers { worker.cancel() }
@@ -583,7 +644,7 @@ extension LegacyHTTPClientTransport {
                     ObjectIdentifier(background.token) == token, stream.stop(failure: error)
                 {
                     self.background?.ending = true
-                    background.raw?.events.finish(throwing: HTTPBackgroundReverseConflict.reusedRequestID)
+                    self.finishRawEvents(error: HTTPBackgroundReverseConflict.reusedRequestID)
                 }
                 throw error
             }

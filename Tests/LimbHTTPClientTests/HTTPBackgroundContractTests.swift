@@ -1040,3 +1040,139 @@ extension HTTPBackgroundContractTests {
         }
     }
 }
+
+private func reopenAfterReadinessFailure(_ client: Client) async throws -> HTTPBackgroundEvents {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while true {
+        do {
+            return try await client.backgroundEvents(readyBy: deadline)
+        } catch HTTPBackgroundEventsError.alreadyListening where ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
+extension HTTPBackgroundContractTests {
+    @Test func readyOpenAllowsOneToolCallAfterHeadWithNoEvents() async throws {
+        let headReleasedAt = Mutex<ContinuousClock.Instant?>(nil)
+        try await withRawPeer(route: { request, _ in
+            if request.isGET { return RawReply("") }
+            if request.method == "tools/call" {
+                guard let released = headReleasedAt.withLock({ $0 }), request.receivedAt >= released else {
+                    return .fixed(status: 500)
+                }
+                return .fixed(request.result(["content": [["type": "text", "text": "ready"]]]))
+            }
+            return legacyReply(request)
+        }) { peer, url in
+            try await withClient(url, options: options) { client in
+                let operation = Task {
+                    let handle = try await client.backgroundEvents(readyBy: .now + .seconds(2))
+                    let returnedAt = ContinuousClock.now
+                    let result = try await client.callTool("one")
+                    await handle.cancel()
+                    return (returnedAt, result.value.content)
+                }
+                defer { operation.cancel() }
+                let get = try await peer.awaitGET()
+                assertGET(get, session: "background")
+                #expect(peer.posts.allSatisfy { $0.method != "tools/call" })
+                let releasedAt = ContinuousClock.now
+                headReleasedAt.withLock { $0 = releasedAt }
+                try await peer.send(.stream(), on: get)
+                let (returnedAt, content) = try await operation.value
+                #expect(returnedAt >= releasedAt)
+                #expect(content == [.text("ready")])
+                #expect(peer.posts.filter { $0.method == "tools/call" }.count == 1)
+            }
+        }
+    }
+
+    @Test func readyOpenUsesCallerDeadlineAndReleasesItsReservation() async throws {
+        try await withRawPeer(route: { request, count in
+            if request.isGET { return count == 1 ? RawReply("") : .stream() }
+            return legacyReply(request)
+        }) { peer, url in
+            try await withClient(url, options: options) { client in
+                // Finish initialization before starting the caller's shorter budget.
+                _ = try await client.listTools()
+                let deadline = ContinuousClock.now + .milliseconds(600)
+                let opening = Task { try await client.backgroundEvents(readyBy: deadline) }
+                defer { opening.cancel() }
+                let first = try await peer.awaitGET()
+                try #require(first.receivedAt < deadline)
+                await #expect(throws: HTTPBackgroundEventsError.timedOut) { try await opening.value }
+                let failedAt = ContinuousClock.now
+                #expect(failedAt >= deadline)
+                #expect(failedAt < deadline + .seconds(1))
+                #expect(peer.gets.count == 1)
+                let fresh = try await reopenAfterReadinessFailure(client)
+                await fresh.cancel()
+                try await waitForPeer { !peer.openConnections.contains(first.connection) }
+                #expect(peer.gets.count == 2)
+            }
+        }
+    }
+
+    @Test func cancellingReadyOpenReleasesItsRawReservation() async throws {
+        try await withRawPeer(route: { request, count in
+            if request.isGET { return count == 1 ? RawReply("") : .stream() }
+            return legacyReply(request)
+        }) { peer, url in
+            try await withClient(url, options: options) { client in
+                _ = try await client.listTools()
+                let opening = Task { try await client.backgroundEvents(readyBy: .now + .seconds(3)) }
+                defer { opening.cancel() }
+                let first = try await peer.awaitGET()
+                opening.cancel()
+                await #expect(throws: CancellationError.self) { try await opening.value }
+
+                let fresh = try await reopenAfterReadinessFailure(client)
+                await fresh.cancel()
+                try await waitForPeer { !peer.openConnections.contains(first.connection) }
+                #expect(peer.gets.count == 2)
+            }
+        }
+    }
+
+    @Test(arguments: [405, 200])
+    func badReadyHeadReportsExistingErrorAndAllowsAnotherOpen(_ status: Int) async throws {
+        try await withRawPeer(route: { request, count in
+            if request.isGET { return count == 1 ? .fixed(status: status) : .stream() }
+            return legacyReply(request)
+        }) { peer, url in
+            try await withClient(url, options: options) { client in
+                let expected: HTTPBackgroundEventsError = status == 405 ? .unavailable : .protocolViolation
+                await #expect(throws: expected) {
+                    try await client.backgroundEvents(readyBy: .now + .seconds(2))
+                }
+                #expect(peer.gets.count == 1)
+                let fresh = try await reopenAfterReadinessFailure(client)
+                await fresh.cancel()
+                #expect(peer.gets.count == 2)
+            }
+        }
+    }
+
+    @Test func clientCloseUnblocksPendingReadyOpen() async throws {
+        let policy = HTTPClientOptions(timeout: .seconds(15), legacyVersion: .v2025_11_25)
+        try await withRawPeer(route: { request, _ in
+            request.isGET ? RawReply("") : legacyReply(request)
+        }) { peer, url in
+            try await withClient(url, options: policy) { client in
+                let completed = Mutex(false)
+                let opening = Task {
+                    defer { completed.withLock { $0 = true } }
+                    return try await client.backgroundEvents(readyBy: .now + .seconds(10))
+                }
+                defer { opening.cancel() }
+                let get = try await peer.awaitGET()
+                await client.close()
+                try await waitForPeer { completed.withLock { $0 } }
+                await #expect(throws: HTTPBackgroundEventsError.unavailable) { try await opening.value }
+                try await waitForPeer { !peer.openConnections.contains(get.connection) }
+                #expect(peer.gets.count == 1)
+            }
+        }
+    }
+}

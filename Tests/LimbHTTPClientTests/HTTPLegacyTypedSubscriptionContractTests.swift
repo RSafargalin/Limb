@@ -590,3 +590,38 @@ extension HTTPLegacyTypedSubscriptionContractTests {
         }
     }
 }
+
+extension HTTPLegacyTypedSubscriptionContractTests {
+    @Test func rawReadinessDeadlineLeavesPendingTypedSubscriptionOnOriginalGET() async throws {
+        try await withRawPeer(route: { request, count in
+            request.typedGET ? RawReply("") : typedFixtureReply(request, count: count)
+        }) { peer, url in
+            try await withClient(url, options: typedHTTPOptions) { client in
+                let filter = ClientSubscriptionFilter(toolsListChanged: true)
+                let opening = Task { try await client.subscribe(filter: filter, timeout: .seconds(3)) }
+                defer { opening.cancel() }
+                let get = try await peer.typedGET()
+
+                await #expect(throws: HTTPBackgroundEventsError.timedOut) {
+                    try await client.backgroundEvents(readyBy: .now + .milliseconds(350))
+                }
+
+                try await peer.send(.stream(), on: get)
+                let subscription = try await opening.value
+                #expect(subscription.confirmedFilter == filter)
+                let raw = try await client.backgroundEvents(readyBy: .now + .seconds(2))
+                let watchdog = Task {
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    await client.close()
+                }
+                defer { watchdog.cancel() }
+                try await peer.send(typedChunk(typedNotice(toolsChanged)), on: get)
+                var events = subscription.makeAsyncIterator()
+                #expect(try await events.next() == .toolsListChanged)
+                #expect(peer.typedGETs.count == 1)
+                await raw.cancel()
+                await subscription.cancel()
+            }
+        }
+    }
+}

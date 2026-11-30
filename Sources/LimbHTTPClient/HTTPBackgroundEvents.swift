@@ -127,6 +127,19 @@ public final class HTTPBackgroundEvents: AsyncSequence, Sendable {
 extension Client {
     /// Reserve the current legacy HTTP session's standalone notification stream.
     public nonisolated func backgroundEvents(bufferSize: Int = 32) async throws -> HTTPBackgroundEvents {
+        try await reserveBackgroundEvents(bufferSize: bufferSize, readyBy: nil)
+    }
+
+    /// Reserve the standalone stream and await this listener's initial validated SSE response head.
+    package nonisolated func backgroundEvents(
+        readyBy deadline: ContinuousClock.Instant, bufferSize: Int = 32
+    ) async throws -> HTTPBackgroundEvents {
+        try await reserveBackgroundEvents(bufferSize: bufferSize, readyBy: deadline)
+    }
+
+    private nonisolated func reserveBackgroundEvents(
+        bufferSize: Int, readyBy deadline: ContinuousClock.Instant?
+    ) async throws -> HTTPBackgroundEvents {
         try Task.checkCancellation()
         guard (1...128).contains(bufferSize) else { throw HTTPBackgroundEventsError.invalidBufferSize }
         let target: ClientTransportTarget?
@@ -139,8 +152,11 @@ extension Client {
         guard let target, let transport = target.transport as? LegacyHTTPClientTransport else {
             throw HTTPBackgroundEventsError.unsupportedTransport
         }
-        return try await transport.openBackground(
-            owner: self, target: target, bufferSize: bufferSize)
+        if let deadline {
+            return try await transport.openBackground(
+                owner: self, target: target, bufferSize: bufferSize, readyBy: deadline)
+        }
+        return try await transport.openBackground(owner: self, target: target, bufferSize: bufferSize)
     }
 }
 
