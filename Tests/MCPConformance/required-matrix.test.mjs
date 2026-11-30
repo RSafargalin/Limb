@@ -33,6 +33,7 @@ const modernOAuthScenarios = [
   "auth/iss-supported",
   "auth/iss-not-advertised",
 ];
+const migrationScenario = "auth/authorization-server-migration";
 const rejectionScenario = "auth/metadata-issuer-mismatch";
 const rejectionVerdict = "sep-2468-client-validate-metadata-issuer";
 const inventory = {
@@ -238,7 +239,8 @@ const scenario = process.env.MCP_CONFORMANCE_SCENARIO;
 assert.equal(url, "http://127.0.0.1:9/mcp");
 const revision = process.env.MCP_CONFORMANCE_PROTOCOL_VERSION;
 const rejection = scenario === ${JSON.stringify(rejectionScenario)} && revision === "2026-07-28";
-const oauth = rejection || ${JSON.stringify([...oauthScenarios, ...modernOAuthScenarios])}.includes(scenario);
+const migration = scenario === ${JSON.stringify(migrationScenario)} && revision === "2026-07-28";
+const oauth = migration || rejection || ${JSON.stringify([...oauthScenarios, ...modernOAuthScenarios])}.includes(scenario);
 assert.equal(oauth ? "oauth" : "ordinary", profile);
 assert.ok(revision === "2025-11-25" || revision === "2026-07-28");
 const legacyFailureMode = mode === "failures" && revision === "2025-11-25"
@@ -344,6 +346,7 @@ async function session(t, mode = "valid", modernOAuth = false) {
   const inventories = Object.fromEntries(versions.map((revision) => [revision, {
     ...inventory,
     client: mode.startsWith("rejection") ? ["tools_call", rejectionScenario]
+      : mode === "migration" ? ["tools_call", migrationScenario]
       : modernOAuth && revision === versions[1] ? [...inventory.client, ...modernOAuthScenarios] : inventory.client,
   }]));
   const frozen = Object.fromEntries(versions.map((revision) => {
@@ -413,7 +416,8 @@ async function session(t, mode = "valid", modernOAuth = false) {
     });
     assert.ifError(result.error);
     assert.equal(result.signal, null);
-    assert.equal(result.status, status, result.stdout + result.stderr);
+    if (status !== undefined) assert.equal(result.status, status, result.stdout + result.stderr);
+    return result.status;
   };
   const logged = async (path) => (await readFile(path, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   return { calls, lifecycle, identities, logged, output, receipt, run };
@@ -716,4 +720,38 @@ test("requires the stock rejection output to match the observed fixture output b
     assert.match(row.reason, /stdout/i);
   }
   assert.ok(report.matrix.filter((row) => !isRejection(row)).every(({ status }) => status === "passed"));
+});
+
+test("routes issuer migration by revision and requires more than negotiation and stock success", async (t) => {
+  const s = await session(t, "migration");
+  const exitCode = await s.run();
+  const report = await readJSON(join(s.output, "report.json"));
+  const metrics = await readJSON(join(s.output, "stock-metrics.json"));
+  const rows = report.matrix.filter(({ scenario }) => scenario === migrationScenario);
+  assert.equal(rows.length, versions.length * codecs.length);
+  for (const revision of versions) {
+    for (const codec of codecs) {
+      const row = rows.find((entry) => entry.revision === revision && entry.codec === codec);
+      assert.ok(row);
+      assert.equal(row.role, "client");
+      assert.equal(row.fixture, ["client", codec, revision === versions[1] ? "oauth" : "ordinary"].join("-"));
+      assert.equal(row.wireRequired, true);
+      const stock = metrics.results.find((result) =>
+        result.scenario === migrationScenario && result.revision === revision && result.codec === codec);
+      assert.equal(stock.exitCode, 0);
+      assert.equal(stock.stockPassed, true);
+      assert.equal(stock.fixtureFailed, false);
+      assert.equal(row.checks.results.find(({ id }) => id === expected.id).status, "SUCCESS");
+      if (revision === versions[1]) {
+        assert.ok(["failed", "unverified"].includes(row.status), JSON.stringify(row));
+        assert.match(row.reason, /migration/i);
+      } else {
+        assert.equal(row.wireRevision, revision);
+        assert.equal(row.status, "passed");
+      }
+    }
+  }
+  assert.ok(report.matrix.filter(({ scenario }) => scenario !== migrationScenario)
+    .every(({ status }) => status === "passed"));
+  assert.equal(exitCode, 1);
 });

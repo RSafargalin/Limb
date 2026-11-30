@@ -294,18 +294,48 @@ private actor FixtureScopeObservations {
     func record(_ failure: HTTPAuthorizationFailure) { failures.append(failure) }
 }
 
-private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
+private actor FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     let endpoint: String
     let resource: String
     let discovery: FixtureDiscovery
-    let modernPositive: ModernPositiveScenario?
+    let requiresExactRegistrationPath: Bool
     let resourceOrigin: FixtureOrigin
-    let issuerOrigin: FixtureOrigin
-    let issuer: String
+    private var issuerOrigin: FixtureOrigin
+    private var issuer: String
     let registeredClient: OAuthRegistration?
     let dynamicRegistration: FixtureDynamicRegistration?
     let callback: URL
     let scopeObservations: FixtureScopeObservations?
+
+    init(
+        endpoint: String, resource: String, discovery: FixtureDiscovery, requiresExactRegistrationPath: Bool,
+        resourceOrigin: FixtureOrigin, issuerOrigin: FixtureOrigin, issuer: String,
+        registeredClient: OAuthRegistration?, dynamicRegistration: FixtureDynamicRegistration?,
+        callback: URL, scopeObservations: FixtureScopeObservations?
+    ) {
+        self.endpoint = endpoint
+        self.resource = resource
+        self.discovery = discovery
+        self.requiresExactRegistrationPath = requiresExactRegistrationPath
+        self.resourceOrigin = resourceOrigin
+        self.issuerOrigin = issuerOrigin
+        self.issuer = issuer
+        self.registeredClient = registeredClient
+        self.dynamicRegistration = dynamicRegistration
+        self.callback = callback
+        self.scopeObservations = scopeObservations
+    }
+
+    #if LIMB_OAUTH_CONFORMANCE
+    func migrate(to newIssuer: String) throws {
+        guard registeredClient == nil, dynamicRegistration != nil, resource == endpoint,
+              let newURL = URL(string: newIssuer), let newOrigin = FixtureOrigin(newURL),
+              OAuthConformanceOrigins.allowMigratedIssuer(resource: endpoint, previousIssuer: issuer, issuer: newIssuer)
+        else { throw AdapterFailure.unexpectedAuthority }
+        issuer = newIssuer
+        issuerOrigin = newOrigin
+    }
+    #endif
 
     func select(
         resource: String, profile: OAuthProfile, candidates: [OAuthAuthorityCandidate],
@@ -320,7 +350,7 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
             }
             try await dynamicRegistration.select(
                 candidate, origin: issuerOrigin,
-                expectedPath: discovery == .standard && modernPositive == nil
+                expectedPath: discovery == .standard && !requiresExactRegistrationPath
                     ? nil : discovery.routePrefix + "/register"
             )
         }
@@ -417,6 +447,8 @@ func runOAuthConformance() async throws {
 }
 
 private enum OAuthConformanceAdapter {
+    private static let migrationScenario = "auth/authorization-server-migration"
+
     static func run() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let scenario = env["MCP_CONFORMANCE_SCENARIO"] else { throw AdapterFailure.unsupportedScenario }
@@ -432,7 +464,7 @@ private enum OAuthConformanceAdapter {
             usesPublicRegistration = false
             scopeObservations = nil
         case ModernPositiveScenario.withoutOfflineAccess.rawValue, ModernPositiveScenario.issuerSupported.rawValue,
-             ModernPositiveScenario.issuerNotAdvertised.rawValue:
+             ModernPositiveScenario.issuerNotAdvertised.rawValue, migrationScenario:
             dynamicRegistration = FixtureDynamicRegistration(method: .publicClient, acceptsGenericPublicResponse: true)
             usesPublicRegistration = false
             scopeObservations = nil
@@ -476,7 +508,7 @@ private enum OAuthConformanceAdapter {
         let legacy: ProtocolVersion?
         let requestedRevision = env["MCP_CONFORMANCE_PROTOCOL_VERSION"] ?? ""
         switch requestedRevision {
-        case "2025-11-25" where modernPositive == nil && modernRejection == nil:
+        case "2025-11-25" where modernPositive == nil && modernRejection == nil && scenario != migrationScenario:
             profile = .r2025_11_25
             legacy = .v2025_11_25
         case "2026-07-28":
@@ -559,7 +591,8 @@ private enum OAuthConformanceAdapter {
             )
         }
         let host = FixtureHost(
-            endpoint: endpoint, resource: resource, discovery: discovery, modernPositive: modernPositive,
+            endpoint: endpoint, resource: resource, discovery: discovery,
+            requiresExactRegistrationPath: modernPositive != nil || scenario == migrationScenario,
             resourceOrigin: resourceOrigin, issuerOrigin: issuerOrigin,
             issuer: issuer, registeredClient: registration, dynamicRegistration: dynamicRegistration,
             callback: callback, scopeObservations: scopeObservations
@@ -571,7 +604,12 @@ private enum OAuthConformanceAdapter {
         options.authorizationCoordinator = coordinator
         options.authorizationProfile = profile
         do {
-            if let modernRejection {
+            if scenario == migrationScenario {
+                try await exerciseMigration(
+                    url, options: options, coordinator: coordinator, host: host,
+                    endpoint: endpoint, resourceOrigin: resourceOrigin, expectedRevision: requestedRevision
+                )
+            } else if let modernRejection {
                 try await exerciseRejection(url, options: options, coordinator: coordinator, scenario: modernRejection)
             } else if let scopeObservations {
                 try await exerciseScope(
@@ -626,6 +664,56 @@ private enum OAuthConformanceAdapter {
         }
         try await client.shutdown()
         return issuer
+    }
+
+    private static func exerciseMigration(
+        _ url: URL, options: HTTPClientOptions, coordinator: HTTPAuthorizationCoordinator,
+        host: FixtureHost, endpoint: String, resourceOrigin: FixtureOrigin, expectedRevision: String
+    ) async throws {
+        #if LIMB_OAUTH_CONFORMANCE
+        let first = try await requireChallenge(url, options: options)
+        try checkMigrationChallenge(first, endpoint: endpoint, phase: .bootstrap)
+        _ = try await coordinator.authorize(
+            first, selector: nil, action: .authorize(scopes: nil), deadline: .now + .seconds(15)
+        )
+        let client = try await Client.connect(http: .init(url), options: options)
+        do {
+            try reportScopeNegotiation(client, scenario: migrationScenario, expectedRevision: expectedRevision)
+            let second: HTTPAuthorizationFailure
+            do {
+                _ = try await client.listTools()
+                throw AdapterFailure.unexpectedAnonymousSuccess
+            } catch let failure as HTTPAuthorizationFailure {
+                try checkMigrationChallenge(failure, endpoint: endpoint, phase: .operation)
+                second = failure
+            }
+            let nextIssuer = try await discoverFixtureIssuer(
+                matchingResource: endpoint, url: url, resourceOrigin: resourceOrigin, path: protectedResourceMetadataPath
+            )
+            try await host.migrate(to: nextIssuer)
+            _ = try await coordinator.authorize(
+                second, selector: nil, action: .authorize(scopes: nil), deadline: .now + .seconds(15)
+            )
+            try await invokeFixtureTool(client)
+        } catch {
+            await client.close()
+            throw error
+        }
+        await client.close()
+        #else
+        throw AdapterFailure.unsupportedScenario
+        #endif
+    }
+
+    private static func checkMigrationChallenge(
+        _ failure: HTTPAuthorizationFailure, endpoint: String, phase: AuthorizationPhase
+    ) throws {
+        let metadata = String(endpoint.dropLast("/mcp".count)) + protectedResourceMetadataPath
+        let expected = "Bearer scope=\"mcp:basic\", resource_metadata=\"\(metadata)\""
+        guard failure.status == 401, !failure.challengesTruncated, failure.rawWWWAuthenticate == [expected],
+              failure.recovery?.phase == phase, failure.recovery?.requestURL == endpoint,
+              failure.recovery?.profile == .r2026_07_28
+        else { throw AdapterFailure.unexpectedChallenge }
     }
 
     private static func exerciseScope(

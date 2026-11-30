@@ -207,7 +207,7 @@ export function verifyChecks(checks, scenario, version, profile) {
   }
 }
 
-export function runStockChecks({ label: suite, versions, scenarios, verify, verifyWithClientOutput, runnerDigest }) {
+export function runStockChecks({ label: suite, versions, scenarios, verify, verifyWithClientOutput, runnerDigest, nodeArguments = [] }) {
   const [runner, defaultClient, foundationClient, ...extraArgs] = process.argv.slice(2);
   assert.ok(runner && defaultClient && foundationClient && extraArgs.length === 0,
     `usage: ${suite}.mjs <stock runner entrypoint> <default client> <FoundationJSON client>`);
@@ -243,7 +243,7 @@ export function runStockChecks({ label: suite, versions, scenarios, verify, veri
           symlinkSync(client, join(cell, 'client'));
         }
         const result = spawnSync(process.execPath, [
-          runnerPath, 'client', '--command', command, '--scenario', `auth/${scenario}`,
+          ...nodeArguments, runnerPath, 'client', '--command', command, '--scenario', `auth/${scenario}`,
           '--spec-version', version, '--output-dir', 'reports',
         ], { cwd: cell, encoding: 'utf8', timeout: 45_000, maxBuffer: 4 * 1024 * 1024 });
         writeFileSync(join(cell, 'runner.stdout'), result.stdout ?? '');
@@ -264,7 +264,7 @@ export function runStockChecks({ label: suite, versions, scenarios, verify, veri
               `fixture did not exit cleanly: ${JSON.stringify(receipt)}`);
             const stdout = readFileSync(join(report, 'stdout.txt'), 'utf8');
             assert.equal(stdout, readFileSync(join(cell, 'fixture.stdout'), 'utf8'), 'stock stdout differs from fixture stdout');
-            verifyWithClientOutput(checks, stdout, scenario, version);
+            verifyWithClientOutput(checks, stdout, scenario, version, result.stderr, cell);
           } else {
             verify(checks, scenario, version);
           }

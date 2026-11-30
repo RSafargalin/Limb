@@ -6,6 +6,7 @@ import { access, mkdir, readFile, readdir, realpath, stat, symlink, writeFile } 
 import { createServer, isIP } from 'node:net';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyModernMigration, verifyModernMigrationHeaders } from './auth-modern-migration.mjs';
 import { verifyRejection } from './auth-modern-rejection.mjs';
 import { diagnosticSeparator, parseFrozenDiagnostics, parseLegacyDiagnostics } from './diagnostic-inventory.mjs';
 import { clientReceipts, serverObserver, summarizeWire } from './required-matrix-wire.mjs';
@@ -37,6 +38,7 @@ const modernOAuthScenarios = new Set([
   'auth/offline-access-not-supported',
   'auth/iss-supported',
   'auth/iss-not-advertised',
+  'auth/authorization-server-migration',
 ]);
 const modernOAuthRejections = new Set([
   'auth/resource-mismatch',
@@ -50,11 +52,16 @@ const dnsScenario = 'dns-rebinding-protection';
 const node = process.execPath;
 const reporter = fileURLToPath(new URL('./release-report.mjs', import.meta.url));
 const clientWrapper = fileURLToPath(new URL('./required-matrix-client.mjs', import.meta.url));
+const migrationObserver = fileURLToPath(new URL('./auth-modern-migration-headers.mjs', import.meta.url));
 const active = new Set();
 let stopping = false;
 
 function expectsOAuthRejection({ role, revision, scenario }) {
   return role === 'client' && revision === '2026-07-28' && modernOAuthRejections.has(scenario);
+}
+
+function requiresOAuthMigrationProof({ required, role, revision, scenario }) {
+  return required && role === 'client' && revision === '2026-07-28' && scenario === 'auth/authorization-server-migration';
 }
 
 function digest(bytes) {
@@ -69,8 +76,12 @@ function record(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function decodeUTF8(bytes) {
+  return new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(bytes);
+}
+
 function parseJSON(bytes) {
-  return JSON.parse(new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(bytes));
+  return JSON.parse(decodeUTF8(bytes));
 }
 
 function save(path, data) {
@@ -482,6 +493,7 @@ async function runClient(cell, binary, settings, directory, args) {
   await symlink(binary, join(directory, 'fixture'));
   await symlink(node, join(directory, 'node'));
   await symlink(clientWrapper, join(directory, 'client.mjs'));
+  if (requiresOAuthMigrationProof(cell)) args.unshift('--import', migrationObserver);
   args.push('--command', `./node ./client.mjs ${cell.revision}`);
   await save(join(directory, 'command.json'), { command: node, args, fixture: binary });
   const env = { ...processEnvironment(), MCP_CONFORMANCE_PROTOCOL_VERSION: cell.revision };
@@ -556,9 +568,13 @@ async function runCell(cell, index, settings, output, fixtures) {
   const runnerFailed = Boolean(runnerResult && (runnerResult.error || runnerResult.signal || runnerResult.timedOut || runnerResult.exitCode !== 0));
   let rejectionProof;
   let rejectionIssue;
+  let migrationProof;
+  let migrationIssue;
   if (cell.role === 'client') {
-    const raw = await readIfPresent(join(directory, 'fixture.stdout'));
-    const stock = path ? await readIfPresent(join(dirname(path), 'stdout.txt')) : null;
+    const rawPath = join(directory, 'fixture.stdout');
+    const stockPath = path ? join(dirname(path), 'stdout.txt') : null;
+    const raw = await readIfPresent(rawPath);
+    const stock = stockPath ? await readIfPresent(stockPath) : null;
     if (raw) clientReceipts(raw.toString('utf8'), cell, receipts, 'fixture stdout limb-client-negotiation');
     if (stock) clientReceipts(stock.toString('utf8'), cell, receipts, 'stock stdout.txt limb-client-negotiation');
     if (oauthRejection) {
@@ -572,14 +588,39 @@ async function runCell(cell, index, settings, output, fixtures) {
         rejectionIssue = `Unverified early OAuth refusal: ${error.message}`;
       }
     }
+    if (requiresOAuthMigrationProof(cell)) {
+      try {
+        assert.ok(fixtureExitedCleanly && fixtureResult.signal === null && runnerResult?.exitCode === 0 &&
+          runnerResult.signal === null && !runnerFailed && !runnerResult.stdinError,
+        'Expected clean fixture and stock runner exits');
+        assert.ok(values && raw && stock, 'Missing stock checks or a capture of fixture stdout');
+        assert.ok(raw.equals(stock), 'Fixture stdout differs from the stock capture');
+        assert.ok(receipts.length === 2 && receipts.every((receipt) => receipt.revision === revision),
+          'Expected the same wire revision in both captures');
+        const headersPath = join(directory, 'auth-header-presence.jsonl');
+        const headers = await readIfPresent(headersPath);
+        assert.ok(headers, 'Missing Authorization header presence trace');
+        verifyModernMigration(values, decodeUTF8(stock), scenario.slice('auth/'.length), revision);
+        verifyModernMigrationHeaders(decodeUTF8(headers));
+        migrationProof = {
+          checks,
+          fixtureStdout: { path: relative(output, rawPath), sha256: digest(raw) },
+          stockStdout: { path: relative(output, stockPath), sha256: digest(stock) },
+          headerPresence: { path: relative(output, headersPath), sha256: digest(headers) },
+        };
+      } catch (error) {
+        migrationIssue = `Unverified OAuth issuer migration: ${error.message}`;
+      }
+    }
   }
-  const wire = oauthRejection
-    ? { wireRevision: null, wireSource: null, issue: rejectionIssue }
+  const wire = oauthRejection || migrationIssue
+    ? { wireRevision: null, wireSource: null, issue: rejectionIssue ?? migrationIssue }
     : summarizeWire(receipts);
   const { wireRevision, wireSource } = wire;
   await save(join(directory, 'wire.json'), {
     receipts: oauthRejection ? [] : receipts, ...wire,
     ...(rejectionProof === undefined ? {} : { rejectionProof }),
+    ...(migrationProof === undefined ? {} : { migrationProof }),
   });
 
   const fixtureFailed = Boolean(issue || rejectionIssue || fixtureResult?.error || fixtureResult?.timedOut ||
@@ -592,10 +633,11 @@ async function runCell(cell, index, settings, output, fixtures) {
   const gap = settings.gaps.get(scopeKey(cell));
   const failedAttempt = fixtureFailed || runnerFailed || counts?.FAILURE > 0;
   const unavailable = Boolean(!oauthRejection && gap && receipts.length === 0 && failedAttempt);
+  const reason = [unavailable ? gap.reason : undefined, rejectionIssue, migrationIssue].filter(Boolean).join('. ');
   const observation = {
     ...stamps, disposition: unavailable ? 'unsupported_fixture' : 'executed',
     exitCode, signal, wireRevision, wireSource, checks,
-    ...(unavailable ? { reason: gap.reason } : rejectionIssue ? { reason: rejectionIssue } : {}),
+    ...(reason ? { reason } : {}),
   };
   const stockPassed = !runnerFailed && runnerResult?.exitCode === 0 && counts?.SUCCESS > 0 && counts.FAILURE === 0 && counts.WARNING === 0;
   const stockResult = {

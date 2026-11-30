@@ -5,26 +5,47 @@ import Synchronization
 
 // The stock runner assigns the resource and issuer separate local ports.
 package enum OAuthConformanceOrigins {
-    private static let origins = Mutex<Set<ExactString>?>(nil)
+    private struct Pins {
+        let resource: ExactString
+        let issuer: ExactString
+        var origins: Set<ExactString>
+        var didMigrate = false
+    }
+
+    private static let pins = Mutex<Pins?>(nil)
 
     package static func install(resource: String, issuer: String) {
-        let allowed = [resource, issuer].compactMap { value -> ExactString? in
-            guard let url = URL(string: value), url.scheme == "http", url.host == "localhost", let port = url.port,
-                  (1...65_535).contains(port), url.user == nil, url.password == nil else { return nil }
-            return ExactString("http://localhost:\(port)")
+        let allowed = [resource, issuer].compactMap(loopbackOrigin)
+        pins.withLock { pins in
+            precondition(pins == nil, "OAuth conformance origins are already installed")
+            pins = Pins(resource: ExactString(resource), issuer: ExactString(issuer), origins: Set(allowed))
         }
-        origins.withLock { origins in
-            precondition(origins == nil, "OAuth conformance origins are already installed")
-            origins = Set(allowed)
+    }
+
+    package static func allowMigratedIssuer(resource: String, previousIssuer: String, issuer: String) -> Bool {
+        guard let issuerOrigin = loopbackOrigin(issuer), issuerOrigin == ExactString(issuer) else { return false }
+        return pins.withLock { pins in
+            guard var initial = pins, !initial.didMigrate, initial.origins.count == 2,
+                  initial.resource == ExactString(resource), initial.issuer == ExactString(previousIssuer),
+                  initial.origins.insert(issuerOrigin).inserted else { return false }
+            initial.didMigrate = true
+            pins = initial
+            return true
         }
+    }
+
+    private static func loopbackOrigin(_ value: String) -> ExactString? {
+        guard let url = URL(string: value), url.scheme == "http", url.host == "localhost", let port = url.port,
+              (1...65_535).contains(port), url.user == nil, url.password == nil else { return nil }
+        return ExactString("http://localhost:\(port)")
     }
 
     static func contains(_ origin: String) -> Bool {
-        origins.withLock { $0?.contains(ExactString(origin)) == true }
+        pins.withLock { $0?.origins.contains(ExactString(origin)) == true }
     }
 
     static var loopbackDNSOverride: [String: String] {
-        origins.withLock { $0?.isEmpty == false ? ["localhost": "127.0.0.1"] : [:] }
+        pins.withLock { $0?.origins.isEmpty == false ? ["localhost": "127.0.0.1"] : [:] }
     }
 }
 #endif
