@@ -18,6 +18,9 @@ const statusNames = ['SUCCESS', 'INFO', 'WARNING', 'FAILURE', 'SKIPPED'];
 const oauthScenarios = new Set([
   'auth/pre-registration',
   'auth/basic-cimd',
+  'auth/token-endpoint-auth-basic',
+  'auth/token-endpoint-auth-post',
+  'auth/token-endpoint-auth-none',
   'auth/scope-step-up',
   'auth/scope-retry-limit',
   'auth/scope-from-www-authenticate',

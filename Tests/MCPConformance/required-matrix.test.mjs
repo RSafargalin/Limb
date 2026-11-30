@@ -19,10 +19,13 @@ const oauthScenarios = [
   "auth/scope-from-www-authenticate",
   "auth/scope-from-scopes-supported",
   "auth/scope-omitted-when-undefined",
+  "auth/token-endpoint-auth-basic",
+  "auth/token-endpoint-auth-post",
+  "auth/token-endpoint-auth-none",
 ];
 const inventory = {
   server: ["tools-list", "dns-rebinding-protection"],
-  client: ["tools_call", ...oauthScenarios, "auth/token-endpoint-auth-none"],
+  client: ["tools_call", ...oauthScenarios, "auth/metadata-default"],
 };
 const expected = { id: "test", name: "expected success" };
 const commit = "ab".repeat(20);

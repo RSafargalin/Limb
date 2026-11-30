@@ -11,7 +11,7 @@ private enum AdapterFailure: String, Error {
     case unexpectedAnonymousSuccess, unexpectedChallenge, authorizationFailure
     case unexpectedAuthority, browserFailure, authenticatedConnectFailure
     case listFailure, unexpectedToolList, toolCallFailure, unexpectedToolResult
-    case unexpectedScopeAttempts, unexpectedScopeFailure
+    case unexpectedScopeAttempts, unexpectedScopeFailure, invalidRegistration
 }
 
 private struct RunnerRegistration: Decodable {
@@ -23,6 +23,114 @@ private struct RunnerRegistration: Decodable {
         case issuer
         case clientID = "client_id"
         case clientSecret = "client_secret"
+    }
+}
+
+private enum FixtureAuthenticationMethod: String {
+    case basic = "client_secret_basic"
+    case post = "client_secret_post"
+    case publicClient = "none"
+}
+
+private actor FixtureDynamicRegistration {
+    private struct Response: Decodable {
+        let clientID: String
+        let clientSecret: String?
+        let authenticationMethod: String
+        let redirectURIs: [String]?
+
+        enum CodingKeys: String, CodingKey {
+            case clientID = "client_id"
+            case clientSecret = "client_secret"
+            case authenticationMethod = "token_endpoint_auth_method"
+            case redirectURIs = "redirect_uris"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            clientID = try fields.decode(String.self, forKey: .clientID)
+            clientSecret = fields.contains(.clientSecret)
+                ? try fields.decode(String.self, forKey: .clientSecret) : nil
+            authenticationMethod = try fields.decode(String.self, forKey: .authenticationMethod)
+            redirectURIs = fields.contains(.redirectURIs)
+                ? try fields.decode([String].self, forKey: .redirectURIs) : nil
+        }
+    }
+
+    private let method: FixtureAuthenticationMethod
+    private var endpoint: URL?
+
+    init(method: FixtureAuthenticationMethod) {
+        self.method = method
+    }
+
+    func select(_ candidate: OAuthAuthorityCandidate, origin: FixtureOrigin) throws {
+        guard candidate.isAvailable, let uri = candidate.registrationEndpoint,
+              let url = URL(string: uri), origin.matches(url),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.percentEncodedPath.hasPrefix("/"), components.percentEncodedQuery == nil
+        else { throw AdapterFailure.unexpectedAuthority }
+        endpoint = url
+    }
+
+    func register(
+        authority: OAuthAuthority, origin: FixtureOrigin, callback: URL, deadline: ContinuousClock.Instant
+    ) async throws -> OAuthRegistration {
+        try Task.checkCancellation()
+        guard let endpoint, deadline > .now else { throw AdapterFailure.invalidRegistration }
+
+        var request = HTTPClientRequest(url: endpoint.absoluteString)
+        request.method = .POST
+        request.headers.add(name: "Content-Type", value: "application/json")
+        let body: [String: Any] = [
+            "client_name": "Limb Conformance",
+            "redirect_uris": [callback.absoluteString],
+            "application_type": "native",
+            "token_endpoint_auth_method": method.rawValue,
+        ]
+        let encoded = try JSONSerialization.data(withJSONObject: body)
+        request.body = .bytes(ByteBuffer(bytes: encoded))
+
+        var configuration = HTTPClient.Configuration(redirectConfiguration: .disallow)
+        if origin.host == "localhost" {
+            configuration.dnsOverride = ["localhost": "127.0.0.1"]
+        }
+        let http = HTTPClient(configuration: configuration)
+        let response: Response
+        do {
+            let remaining = min(ContinuousClock.now.duration(to: deadline), .seconds(5))
+            guard remaining > .zero else { throw AdapterFailure.invalidRegistration }
+            let time = remaining.components
+            let timeout = TimeAmount.nanoseconds(time.seconds * 1_000_000_000 + time.attoseconds / 1_000_000_000)
+            let reply = try await http.execute(request, timeout: timeout)
+            guard reply.status.code == 201 else { throw AdapterFailure.invalidRegistration }
+            let bytes = try await reply.body.collect(upTo: 64 * 1024)
+            response = try JSONDecoder().decode(Response.self, from: Data(bytes.readableBytesView))
+        } catch {
+            try? await http.shutdown()
+            throw error
+        }
+        try await http.shutdown()
+        try Task.checkCancellation()
+        guard deadline > .now, response.authenticationMethod == method.rawValue,
+              response.redirectURIs.map({ $0 == [callback.absoluteString] }) != false
+        else { throw AdapterFailure.invalidRegistration }
+
+        let authentication: OAuthClientAuthentication
+        switch (method, response.clientSecret) {
+        case (.basic, let secret?):
+            authentication = .clientSecretBasic(try Secret(secret))
+        case (.post, let secret?):
+            authentication = .clientSecretPost(try Secret(secret))
+        case (.publicClient, nil):
+            authentication = .none
+        default:
+            throw AdapterFailure.invalidRegistration
+        }
+        return try OAuthRegistration(
+            id: "conformance-dynamic-registration", authority: authority, clientID: response.clientID,
+            authentication: authentication, redirectURI: callback.absoluteString
+        )
     }
 }
 
@@ -78,6 +186,7 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     let issuerOrigin: FixtureOrigin
     let issuer: String
     let registeredClient: OAuthRegistration?
+    let dynamicRegistration: FixtureDynamicRegistration?
     let callback: URL
     let scopeObservations: FixtureScopeObservations?
 
@@ -86,6 +195,12 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         deadline: ContinuousClock.Instant
     ) async throws -> OAuthAuthority {
         guard resource == endpoint, candidates.count == 1 else { throw AdapterFailure.unexpectedAuthority }
+        if let dynamicRegistration {
+            guard let candidate = candidates.first, candidate.authority == .issuer(issuer) else {
+                throw AdapterFailure.unexpectedAuthority
+            }
+            try await dynamicRegistration.select(candidate, origin: issuerOrigin)
+        }
         return .issuer(issuer)
     }
 
@@ -94,6 +209,11 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     ) async throws -> OAuthRegistration {
         guard authority == .issuer(issuer), accountKey == "conformance-local" else {
             throw AdapterFailure.unexpectedAuthority
+        }
+        if let dynamicRegistration {
+            return try await dynamicRegistration.register(
+                authority: authority, origin: issuerOrigin, callback: callback, deadline: deadline
+            )
         }
         guard let registeredClient else { throw OAuthError.registrationUnavailable }
         return registeredClient
@@ -171,18 +291,34 @@ private enum OAuthConformanceAdapter {
     static func run() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let scenario = env["MCP_CONFORMANCE_SCENARIO"] else { throw AdapterFailure.unsupportedScenario }
+        let dynamicRegistration: FixtureDynamicRegistration?
         let usesPublicRegistration: Bool
         let scopeObservations: FixtureScopeObservations?
         switch scenario {
         case "auth/pre-registration", "auth/basic-cimd":
+            dynamicRegistration = nil
             usesPublicRegistration = false
             scopeObservations = nil
         case "auth/scope-from-www-authenticate", "auth/scope-from-scopes-supported", "auth/scope-omitted-when-undefined":
+            dynamicRegistration = nil
             usesPublicRegistration = true
             scopeObservations = nil
         case "auth/scope-step-up", "auth/scope-retry-limit":
+            dynamicRegistration = nil
             usesPublicRegistration = true
             scopeObservations = FixtureScopeObservations()
+        case "auth/token-endpoint-auth-basic":
+            dynamicRegistration = FixtureDynamicRegistration(method: .basic)
+            usesPublicRegistration = false
+            scopeObservations = nil
+        case "auth/token-endpoint-auth-post":
+            dynamicRegistration = FixtureDynamicRegistration(method: .post)
+            usesPublicRegistration = false
+            scopeObservations = nil
+        case "auth/token-endpoint-auth-none":
+            dynamicRegistration = FixtureDynamicRegistration(method: .publicClient)
+            usesPublicRegistration = false
+            scopeObservations = nil
         default:
             throw AdapterFailure.unsupportedScenario
         }
@@ -227,40 +363,46 @@ private enum OAuthConformanceAdapter {
         #endif
 
         let registration: OAuthRegistration?
-        let settings: OAuthProviderSettings
+        let clientMetadataDocument: OAuthClientIDMetadataDocument?
         if let fixture = preregistration {
             registration = try OAuthRegistration(
                 id: "conformance-registration", authority: .issuer(issuer),
                 clientID: fixture.clientID, authentication: .clientSecretBasic(Secret(fixture.clientSecret)),
                 redirectURI: callback.absoluteString
             )
-            settings = try OAuthProviderSettings(
-                endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
-                accountKey: "conformance-local", timeout: .seconds(15)
-            )
+            clientMetadataDocument = nil
         } else if usesPublicRegistration {
             registration = try OAuthRegistration(
                 id: "conformance-scope-registration", authority: .issuer(issuer),
                 clientID: "test-client-id", authentication: .none, redirectURI: callback.absoluteString
             )
+            clientMetadataDocument = nil
+        } else if dynamicRegistration != nil {
+            registration = nil
+            clientMetadataDocument = nil
+        } else {
+            registration = nil
+            clientMetadataDocument = try OAuthClientIDMetadataDocument(
+                clientID: "https://conformance-test.local/client-metadata.json",
+                clientName: "Limb Conformance", redirectURI: callback.absoluteString
+            )
+        }
+        let settings: OAuthProviderSettings
+        if let clientMetadataDocument {
+            settings = try OAuthProviderSettings(
+                endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
+                accountKey: "conformance-local", timeout: .seconds(15), clientMetadataDocument: clientMetadataDocument
+            )
+        } else {
             settings = try OAuthProviderSettings(
                 endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
                 accountKey: "conformance-local", timeout: .seconds(15)
             )
-        } else {
-            registration = nil
-            let document = try OAuthClientIDMetadataDocument(
-                clientID: "https://conformance-test.local/client-metadata.json",
-                clientName: "Limb Conformance", redirectURI: callback.absoluteString
-            )
-            settings = try OAuthProviderSettings(
-                endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
-                accountKey: "conformance-local", timeout: .seconds(15), clientMetadataDocument: document
-            )
         }
         let host = FixtureHost(
             endpoint: endpoint, resourceOrigin: resourceOrigin, issuerOrigin: issuerOrigin,
-            issuer: issuer, registeredClient: registration, callback: callback, scopeObservations: scopeObservations
+            issuer: issuer, registeredClient: registration, dynamicRegistration: dynamicRegistration,
+            callback: callback, scopeObservations: scopeObservations
         )
         let coordinator = try HTTPAuthorizationCoordinator.oauth(
             settings: settings, authoritySelector: host, browser: host, subjectPolicy: .acceptUnverified
