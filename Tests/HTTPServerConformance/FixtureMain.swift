@@ -3,10 +3,36 @@ import LimbCore
 import LimbServer
 import LimbHTTPServer
 
+private actor ReconnectionGate {
+    private let commands = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private var waiting = false
+
+    nonisolated func finishReconnection() {
+        commands.continuation.yield(())
+    }
+
+    nonisolated func close() {
+        commands.continuation.finish()
+    }
+
+    func waitForCommand() async throws -> Bool {
+        guard !waiting else { return false }
+        waiting = true
+        defer { waiting = false }
+        var iterator = commands.stream.makeAsyncIterator()
+        let receivedCommand = await iterator.next() != nil
+        try Task.checkCancellation()
+        return receivedCommand
+    }
+}
+
 @main enum Main {
     static func main() async throws {
         guard CommandLine.arguments.count == 2 else { fatalError("LimbHTTPServerConformance <revision>") }
         let version = ProtocolVersion(rawValue: CommandLine.arguments[1])
+        let enableSSEPolling = version == .v2025_11_25
+            && ProcessInfo.processInfo.environment["LIMB_CONFORMANCE_SSE_POLLING"] == "1"
+        let reconnectionGate = enableSSEPolling ? ReconnectionGate() : nil
         let requestedPort: UInt16
         if let value = ProcessInfo.processInfo.environment["LIMB_CONFORMANCE_PORT"] {
             guard value.utf8.allSatisfy({ (48...57).contains($0) }),
@@ -23,6 +49,19 @@ import LimbHTTPServer
         config.supportedVersions = [version]
         config.budgets = .network
         let server = Server(configuration: config)
+
+        if let reconnectionGate {
+            try server.register(tool: ToolDefinition(
+                name: "test_reconnection",
+                description: "Wait for the conformance driver to finish the reconnection test.",
+                inputSchema: ["type": "object"]
+            )) { _, _ in
+                guard try await reconnectionGate.waitForCommand() else {
+                    return .error("No reconnection command is available.")
+                }
+                return .text("Reconnection test completed successfully")
+            }
+        }
 
         if version == .v2026_07_28 {
             // The header validation runner calls the first listed tool with empty arguments.
@@ -103,13 +142,19 @@ import LimbHTTPServer
         // Legacy progress, logging and reverse requests travel on the POST SSE stream.
         var httpConfig = HTTPServerConfiguration(enableLegacyPostSSE: true)
         httpConfig.enableLegacyBackgroundSSE = version == .v2025_06_18 || version == .v2025_11_25
+        httpConfig.enableLegacyReplay = enableSSEPolling
         if requestedPort != 0 {
             httpConfig.allowedOrigins = ["http://127.0.0.1:\(requestedPort)"]
         }
         let listener = try HTTPServer(server: server, configuration: httpConfig)
         let port = try await listener.start(port: requestedPort)
         FileHandle.standardOutput.write(Data("http://127.0.0.1:\(port)/mcp\n".utf8))
-        while readLine() != nil {}
+        while let line = readLine() {
+            if line == "finish-reconnection" {
+                reconnectionGate?.finishReconnection()
+            }
+        }
+        reconnectionGate?.close()
         await listener.stop()
     }
 }
