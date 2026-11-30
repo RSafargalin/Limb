@@ -6,10 +6,13 @@ import { access, mkdir, readFile, readdir, realpath, stat, symlink, writeFile } 
 import { createServer, isIP } from 'node:net';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { diagnosticSeparator, parseFrozenDiagnostics, parseLegacyDiagnostics } from './diagnostic-inventory.mjs';
 import { clientReceipts, serverObserver, summarizeWire } from './required-matrix-wire.mjs';
 
 const revisions = ['2025-11-25', '2026-07-28'];
 const roles = ['server', 'client'];
+const legacyRevisions = ['2025-03-26', '2025-06-18'];
+const diagnosticSkipKinds = ['fixture_unqualified', 'dedicated_driver'];
 const codecs = ['default', 'FoundationJSON'];
 const statusNames = ['SUCCESS', 'INFO', 'WARNING', 'FAILURE', 'SKIPPED'];
 const oauthScenario = 'auth/pre-registration';
@@ -124,7 +127,7 @@ function parseInventory(stdout, revision) {
   const count = Number(heading.exec(lines.shift())?.[1]);
   assert.ok(Number.isSafeInteger(count), `Missing or malformed frozen heading for ${revision}`);
 
-  const separator = lines.indexOf('Run and reported, but never scored:');
+  const separator = lines.indexOf(diagnosticSeparator);
   assert.ok(separator !== -1, `Missing frozen inventory separator for ${revision}`);
   const inventory = new Map();
   let role;
@@ -149,6 +152,7 @@ function parseInventory(stdout, revision) {
 }
 
 const scopeKey = ({ revision, role, scenario }) => JSON.stringify([revision, role, scenario]);
+const cellKey = ({ revision, role, codec, scenario }) => JSON.stringify([revision, role, codec, scenario]);
 const profileKey = ({ role, codec, profile }) => JSON.stringify([role, codec, profile]);
 
 function declarations(items, scope, label, validate) {
@@ -185,6 +189,33 @@ async function readArtifact(sourceDirectory, receipt, label) {
   return { path, bytes };
 }
 
+async function collectLegacyInventories(pins, runnerPath, directory) {
+  const combinations = legacyRevisions.flatMap((revision) => roles.map((role) => ({ revision, role })));
+  assert.ok(Array.isArray(pins) && pins.length === combinations.length, 'Runner must pin all four legacy inventory digests');
+  const known = new Set(combinations.map(({ revision, role }) => `${revision}-${role}`));
+  const hashes = new Map();
+  for (const pin of pins) {
+    assert.ok(record(pin) && legacyRevisions.includes(pin.revision) && roles.includes(pin.role), 'Invalid legacy inventory pin');
+    const key = `${pin.revision}-${pin.role}`;
+    assert.ok(known.delete(key) && typeof pin.sha256 === 'string' && /^[0-9a-f]{64}$/.test(pin.sha256), 'Invalid or duplicate legacy inventory pin');
+    hashes.set(key, pin.sha256);
+  }
+
+  const rows = [];
+  const env = { ...processEnvironment(), NO_COLOR: '1' };
+  await save(join(directory, 'legacy-pins.json'), pins);
+  for (const { revision, role } of combinations) {
+    const key = `${revision}-${role}`;
+    const result = await runNode([runnerPath, 'list', '--spec-version', revision, `--${role}`], directory, key, 15_000, env);
+    assert.ok(!result.timedOut && result.exitCode === 0, `Stock legacy inventory failed or timed out for ${key}`);
+    const stdout = await readFile(join(directory, `${key}.stdout`));
+    assert.equal(digest(stdout), hashes.get(key), `Legacy inventory SHA-256 mismatch for ${key}`);
+    const listing = new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(stdout);
+    rows.push(...parseLegacyDiagnostics(listing, revision, role));
+  }
+  return rows;
+}
+
 async function prepare(receiptPath, output) {
   const receipt = parseJSON(await readFile(receiptPath));
   assert.ok(record(receipt) && typeof receipt.commit === 'string' && /^[0-9a-f]{40}$/.test(receipt.commit), 'Invalid receipt commit');
@@ -193,6 +224,10 @@ async function prepare(receiptPath, output) {
   'Invalid environment receipt');
   assert.ok(record(receipt.runner) && nonempty(receipt.runner.name) && nonempty(receipt.runner.version), 'Invalid runner receipt');
   assert.ok(Array.isArray(receipt.fixtures), 'Fixture receipts must be an array');
+  const scopeName = receipt.scope === undefined ? 'required' : receipt.scope;
+  assert.ok(['required', 'diagnostic'].includes(scopeName), 'Invalid receipt scope');
+  const diagnostic = scopeName === 'diagnostic';
+  assert.ok(diagnostic || receipt.diagnosticSkips === undefined, 'diagnosticSkips requires diagnostic scope');
   const timeoutMs = receipt.timeoutMs === undefined ? 30_000 : receipt.timeoutMs;
   const jobs = receipt.jobs === undefined ? 4 : receipt.jobs;
   assert.ok(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2_147_473_647, 'Invalid timeoutMs');
@@ -256,29 +291,38 @@ async function prepare(receiptPath, output) {
     assert.ok(!result.timedOut && result.exitCode === 0, `Stock inventory failed or timed out for ${revision}`);
     const stdout = await readFile(join(inventoryDirectory, `${revision}.stdout`));
     assert.equal(digest(stdout), inventoryHashes.get(revision), `Frozen inventory SHA-256 mismatch for ${revision}`);
-    inventory.push(...parseInventory(stdout.toString('utf8'), revision));
+    const listing = diagnostic
+      ? new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(stdout)
+      : stdout.toString('utf8');
+    const required = parseInventory(listing, revision);
+    inventory.push(...(diagnostic ? parseFrozenDiagnostics(listing, revision, required) : required));
   }
+  if (diagnostic) inventory.push(...await collectLegacyInventories(runner.legacyInventories, runnerPath, inventoryDirectory));
   await checkRunnerHash();
 
   const scope = new Set(inventory.map(scopeKey));
   const oracles = declarations(receipt.oracles === undefined ? [] : receipt.oracles, scope, 'oracle', validateOracle);
   const gaps = declarations(receipt.fixtureGaps === undefined ? [] : receipt.fixtureGaps, scope, 'fixture gap',
     (gap) => assert.ok(nonempty(gap.reason), 'Fixture gap must include a reason'));
+  const skips = declarations(receipt.diagnosticSkips === undefined ? [] : receipt.diagnosticSkips, scope, 'diagnostic skip',
+    ({ kind, reason }) => assert.ok(diagnosticSkipKinds.includes(kind) && nonempty(reason), 'Diagnostic skip must include a valid kind and reason'));
   const matrix = inventory.flatMap((scenario) => codecs.map((codec) => {
     const { role } = scenario;
     const key = scopeKey(scenario);
-    const profile = role === 'client' && scenario.scenario === oauthScenario ? 'oauth' : 'ordinary';
+    const profile = !diagnostic && role === 'client' && scenario.scenario === oauthScenario ? 'oauth' : 'ordinary';
     const fixture = profiles.get(profileKey({ role, codec, profile }));
     assert.ok(fixture, `Missing ${profile} fixture for ${role}/${codec}`);
     const wireRequired = !(role === 'server' && scenario.scenario === dnsScenario);
     const { expectedChecks = [], allowedSkips } = oracles.get(key) ?? {};
+    const skip = skips.get(key);
     return {
-      ...scenario, codec, fixture: fixture.id, required: true, wireRequired,
+      ...scenario, codec, fixture: fixture.id, required: !diagnostic, wireRequired,
+      ...(skip ? { diagnosticSkip: { kind: skip.kind, reason: skip.reason } } : {}),
       ...(wireRequired ? {} : { wireReason: 'Direct DNS-rebinding transport probe may never negotiate MCP' }),
       expectedChecks, ...(allowedSkips === undefined ? {} : { allowedSkips }),
     };
   }));
-  return { commit: receipt.commit, environment: receipt.environment, runner, runnerPath, fixtures, jobs, timeoutMs, matrix, gaps, checkRunnerHash };
+  return { diagnostic, commit: receipt.commit, environment: receipt.environment, runner, runnerPath, fixtures, jobs, timeoutMs, matrix, gaps, checkRunnerHash };
 }
 
 async function reservePort() {
@@ -439,10 +483,23 @@ async function stockChecks(directory, output) {
 async function runCell(cell, index, settings, output, fixtures) {
   const directory = join(output, 'cells', String(index + 1).padStart(4, '0'));
   await mkdir(directory);
-  await mkdir(join(directory, 'stock'));
   await save(join(directory, 'plan.json'), cell);
 
   const fixture = fixtures.get(cell.fixture);
+  const { revision, role, codec, scenario } = cell;
+  const identity = { revision, role, codec, scenario };
+  const stamps = { ...identity, commit: settings.commit, runnerSha256: settings.runner.sha256, fixtureSha256: fixture.sha256 };
+  if (cell.diagnosticSkip) {
+    const observation = {
+      ...stamps, disposition: 'not_run', reason: cell.diagnosticSkip.reason,
+      exitCode: null, signal: null, wireRevision: null, wireSource: null, checks: null,
+    };
+    const stockResult = { ...identity, exitCode: null, signal: null, fixtureFailed: false, counts: null, stockPassed: false };
+    await save(join(directory, 'observation.json'), observation);
+    await save(join(directory, 'stock-result.json'), stockResult);
+    return { observation, stockResult };
+  }
+  await mkdir(join(directory, 'stock'));
   const binary = join(output, fixture.path);
   const args = [
     settings.runnerPath, cell.role, '--scenario', cell.scenario, '--spec-version', cell.revision,
@@ -473,22 +530,47 @@ async function runCell(cell, index, settings, output, fixtures) {
   const gap = settings.gaps.get(scopeKey(cell));
   const failedAttempt = fixtureFailed || runnerFailed || counts?.FAILURE > 0;
   const unavailable = Boolean(gap && receipts.length === 0 && failedAttempt);
-  const { revision, role, codec, scenario } = cell;
   const observation = {
-    revision, role, codec, scenario, commit: settings.commit, runnerSha256: settings.runner.sha256,
-    fixtureSha256: fixture.sha256, disposition: unavailable ? 'unsupported_fixture' : 'executed',
+    ...stamps, disposition: unavailable ? 'unsupported_fixture' : 'executed',
     exitCode, signal, wireRevision, wireSource, checks,
     ...(unavailable ? { reason: gap.reason } : {}),
   };
   const stockPassed = !runnerFailed && runnerResult?.exitCode === 0 && counts?.SUCCESS > 0 && counts.FAILURE === 0 && counts.WARNING === 0;
   const stockResult = {
-    revision, role, codec, scenario, exitCode: runnerResult?.exitCode ?? null, signal: runnerResult?.signal ?? null,
+    ...identity, exitCode: runnerResult?.exitCode ?? null, signal: runnerResult?.signal ?? null,
     fixtureFailed, counts, stockPassed: Boolean(stockPassed),
     issue: [issue, runnerResult?.timedOut ? 'Stock runner watchdog expired' : undefined].filter(Boolean).join('. ') || undefined,
   };
   await save(join(directory, 'stock-result.json'), stockResult);
   await save(join(directory, 'observation.json'), observation);
   return { observation, stockResult };
+}
+
+function diagnosticReport(qualification, plan, stock) {
+  const plansByCell = new Map(plan.map((cell) => [cellKey(cell), cell]));
+  const stockByCell = new Map(stock.map((result) => [cellKey(result), result]));
+  const totals = {
+    cells: plan.length, executed: 0, skipped: 0,
+    fixtureStates: { executed: 0, fixture_unqualified: 0, dedicated_driver: 0, not_run: 0 },
+  };
+  const matrix = qualification.matrix.map((row) => {
+    const key = cellKey(row);
+    const { classification, applicability, diagnosticSkip } = plansByCell.get(key);
+    const stockResult = stockByCell.get(key) ?? null;
+    const fixtureState = diagnosticSkip?.kind ?? {
+      unsupported_fixture: 'fixture_unqualified',
+      executed: 'executed',
+    }[row.disposition] ?? 'not_run';
+    if (row.disposition === 'executed' || row.disposition === 'unsupported_fixture') ++totals.executed;
+    if (diagnosticSkip) ++totals.skipped;
+    ++totals.fixtureStates[fixtureState];
+    return {
+      ...row, classification, applicability, pending: classification === 'pending', fixtureState, stockResult,
+    };
+  });
+  return {
+    schemaVersion: 1, commit: qualification.commit, status: 'collected', qualificationStatus: qualification.status, totals, matrix,
+  };
 }
 
 async function main() {
@@ -532,7 +614,13 @@ async function main() {
   const reportResult = await runNode([reporter, manifest, outputReport], output, 'reporter', 30_000);
   assert.ok(!reportResult.timedOut && [0, 1, 2].includes(reportResult.exitCode), 'Release reporter timed out or did not return a Q04 exit code');
   if (reportResult.exitCode === 2) process.stderr.write(await readFile(join(output, 'reporter.stderr')));
-  process.exitCode = reportResult.exitCode;
+  if (settings.diagnostic && reportResult.exitCode !== 2) {
+    const qualification = parseJSON(await readFile(outputReport));
+    await save(join(output, 'diagnostic-report.json'), diagnosticReport(qualification, matrix, stock));
+    process.exitCode = 0;
+  } else {
+    process.exitCode = reportResult.exitCode;
+  }
 }
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
