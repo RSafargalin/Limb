@@ -111,6 +111,14 @@ private func exercise(_ scenario: String, client: Client, context: String?) asyn
     switch scenario {
     case "request-metadata":
         try check(names.isEmpty, "Unexpected tools in request metadata scenario")
+        if client.protocolVersion.rawValue == "2026-07-28" {
+            // The metadata mock sends a complete result without prompt messages.
+            do {
+                _ = try await client.getPrompt("metadata_probe", options: requestOptions)
+                throw FixtureFailure("Metadata probe returned a valid prompt result")
+            } catch ClientResponseError.invalidResult(method: "prompts/get", error: let error)
+                where error.path == ["messages"] && error.reason == "missing required field" {}
+        }
     case "json-schema-2020-12-preservation":
         guard let focal = tools.value.items.first(where: { $0.name == "json_schema_2020_12_tool" }) else {
             throw FixtureFailure("Missing focal JSON Schema tool")
@@ -214,6 +222,15 @@ try check(["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"].contains(expe
 private let probe = MRTRProbe()
 let handler: ClientInputHandlers
 switch scenario {
+case "request-metadata" where expectedVersion == "2026-07-28":
+    handler = .init(
+        elicitForm: { _, _ in .init(action: .decline) },
+        sample: { _, _ in
+            .init(role: .assistant, content: ["type": "text", "text": "Fixture response"],
+                  model: "fixture", stopReason: "endTurn")
+        },
+        roots: { _ in [.init(uri: "file:///fixture", name: "Fixture")] }
+    )
 case "sep-2322-client-request-state":
     handler = .init(elicitForm: { _, _ in
         try await probe.checkSibling()

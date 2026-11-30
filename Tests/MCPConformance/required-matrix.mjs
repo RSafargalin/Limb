@@ -8,6 +8,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyModernMigration, verifyModernMigrationHeaders } from './auth-modern-migration.mjs';
 import { verifyRejection } from './auth-modern-rejection.mjs';
+import { verifyScopeRetryLimit } from './auth-scope-retry-limit.mjs';
 import { diagnosticSeparator, parseFrozenDiagnostics, parseLegacyDiagnostics } from './diagnostic-inventory.mjs';
 import { clientReceipts, serverObserver, summarizeWire } from './required-matrix-wire.mjs';
 
@@ -58,6 +59,10 @@ let stopping = false;
 
 function expectsOAuthRejection({ role, revision, scenario }) {
   return role === 'client' && revision === '2026-07-28' && modernOAuthRejections.has(scenario);
+}
+
+function expectsScopeRetryLimit({ role, revision, scenario }) {
+  return role === 'client' && revision === '2026-07-28' && scenario === 'auth/scope-retry-limit';
 }
 
 function requiresOAuthMigrationProof({ required, role, revision, scenario }) {
@@ -363,7 +368,9 @@ async function prepare(receiptPath, output) {
     const directDNS = role === 'server' && scenario.scenario === dnsScenario;
     const wireReason = oauthRejection
       ? 'Expected typed OAuth refusal before MCP negotiation. Requires the modern discovery request and stock OAuth trace.'
-      : directDNS ? 'Direct DNS-rebinding transport probe may never negotiate MCP' : undefined;
+      : expectsScopeRetryLimit(scenario)
+        ? 'Expected scope retry exhaustion before MCP negotiation. Requires the modern discovery requests and stock OAuth trace.'
+        : directDNS ? 'Direct DNS-rebinding transport probe may never negotiate MCP' : undefined;
     const { expectedChecks = [], allowedSkips } = oracles.get(key) ?? {};
     const skip = skips.get(key);
     return {
@@ -563,6 +570,8 @@ async function runCell(cell, index, settings, output, fixtures) {
     : await runClient(cell, binary, settings, directory, args);
   const { checks, counts, path, values } = await stockChecks(join(directory, 'stock'), output);
   const oauthRejection = expectsOAuthRejection(cell);
+  const scopeRetryLimit = expectsScopeRetryLimit(cell);
+  const endsBeforeNegotiation = oauthRejection || scopeRetryLimit;
   const fixtureExitedCleanly = !issue && fixtureResult?.exitCode === 0 && !fixtureResult.signal
     && !fixtureResult.error && !fixtureResult.timedOut;
   const runnerFailed = Boolean(runnerResult && (runnerResult.error || runnerResult.signal || runnerResult.timedOut || runnerResult.exitCode !== 0));
@@ -577,15 +586,22 @@ async function runCell(cell, index, settings, output, fixtures) {
     const stock = stockPath ? await readIfPresent(stockPath) : null;
     if (raw) clientReceipts(raw.toString('utf8'), cell, receipts, 'fixture stdout limb-client-negotiation');
     if (stock) clientReceipts(stock.toString('utf8'), cell, receipts, 'stock stdout.txt limb-client-negotiation');
-    if (oauthRejection) {
+    if (endsBeforeNegotiation) {
       try {
         assert.ok(fixtureExitedCleanly && runnerResult?.exitCode === 0 && !runnerFailed, 'Expected clean fixture and stock runner exits');
+        if (scopeRetryLimit) {
+          assert.ok(fixtureResult.signal === null && runnerResult.signal === null && !runnerResult.stdinError,
+            'Expected no process signal or runner stdin error');
+        }
         assert.ok(receipts.length === 0, 'Expected no MCP negotiation receipt');
         assert.ok(values && raw && stock, 'Missing stock checks or a capture of fixture stdout');
         assert.ok(raw.equals(stock), 'Fixture stdout differs from the stock capture');
-        rejectionProof = verifyRejection(values, stock.toString('utf8'), scenario, revision);
+        rejectionProof = scopeRetryLimit
+          ? verifyScopeRetryLimit(values, decodeUTF8(stock), scenario, revision)
+          : verifyRejection(values, stock.toString('utf8'), scenario, revision);
       } catch (error) {
-        rejectionIssue = `Unverified early OAuth refusal: ${error.message}`;
+        const expected = scopeRetryLimit ? 'scope retry limit' : 'early OAuth refusal';
+        rejectionIssue = `Unverified ${expected}: ${error.message}`;
       }
     }
     if (requiresOAuthMigrationProof(cell)) {
@@ -613,12 +629,12 @@ async function runCell(cell, index, settings, output, fixtures) {
       }
     }
   }
-  const wire = oauthRejection || migrationIssue
+  const wire = endsBeforeNegotiation || migrationIssue
     ? { wireRevision: null, wireSource: null, issue: rejectionIssue ?? migrationIssue }
     : summarizeWire(receipts);
   const { wireRevision, wireSource } = wire;
   await save(join(directory, 'wire.json'), {
-    receipts: oauthRejection ? [] : receipts, ...wire,
+    receipts: endsBeforeNegotiation ? [] : receipts, ...wire,
     ...(rejectionProof === undefined ? {} : { rejectionProof }),
     ...(migrationProof === undefined ? {} : { migrationProof }),
   });
@@ -632,7 +648,7 @@ async function runCell(cell, index, settings, output, fixtures) {
     : null;
   const gap = settings.gaps.get(scopeKey(cell));
   const failedAttempt = fixtureFailed || runnerFailed || counts?.FAILURE > 0;
-  const unavailable = Boolean(!oauthRejection && gap && receipts.length === 0 && failedAttempt);
+  const unavailable = Boolean(!endsBeforeNegotiation && gap && receipts.length === 0 && failedAttempt);
   const reason = [unavailable ? gap.reason : undefined, rejectionIssue, migrationIssue].filter(Boolean).join('. ');
   const observation = {
     ...stamps, disposition: unavailable ? 'unsupported_fixture' : 'executed',

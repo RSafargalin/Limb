@@ -6,6 +6,9 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  scenario as scopeRetryScenario, stdout as scopeRetryStdout, trace as scopeRetryTrace,
+} from "./auth-scope-retry-limit.test-fixture.mjs";
 
 const cli = fileURLToPath(new URL("./required-matrix.mjs", import.meta.url));
 const versions = ["2025-11-25", "2026-07-28"];
@@ -15,7 +18,7 @@ const oauthScenarios = [
   "auth/pre-registration",
   "auth/basic-cimd",
   "auth/scope-step-up",
-  "auth/scope-retry-limit",
+  scopeRetryScenario,
   "auth/scope-from-www-authenticate",
   "auth/scope-from-scopes-supported",
   "auth/scope-omitted-when-undefined",
@@ -38,7 +41,7 @@ const rejectionScenario = "auth/metadata-issuer-mismatch";
 const rejectionVerdict = "sep-2468-client-validate-metadata-issuer";
 const inventory = {
   server: ["tools-list", "dns-rebinding-protection"],
-  client: ["tools_call", ...oauthScenarios, "auth/missing-client-id"],
+  client: ["tools_call", ...oauthScenarios.filter((scenario) => scenario !== scopeRetryScenario), "auth/missing-client-id"],
 };
 const expected = { id: "test", name: "expected success" };
 const commit = "ab".repeat(20);
@@ -93,8 +96,9 @@ if (copiedNegotiation) {
     env: { ...process.env, MCP_CONFORMANCE_SCENARIO: scenario, MCP_CONFORMANCE_PROTOCOL_VERSION: revision },
   });
   assert.ifError(child.error);
-  const changedStdout = config.mode === "rejection-stdout" && scenario === config.rejectionScenario
-    && revision === config.versions[1];
+  const changedStdout = revision === config.versions[1]
+    && ((config.mode === "rejection-stdout" && scenario === config.rejectionScenario)
+      || (config.mode === "scope-retry-stdout" && scenario === config.scopeRetryScenario));
   writeFileSync(join(output, "stdout.txt"), child.stdout + (changedStdout ? "\n" : ""));
   writeFileSync(join(output, "stderr.txt"), child.stderr);
   assert.equal(child.status, 0, child.stderr);
@@ -220,6 +224,9 @@ if (role === "client" && scenario === config.rejectionScenario && revision === c
     } },
   );
 }
+if (role === "client" && scenario === config.scopeRetryScenario && revision === config.versions[1]) {
+  checks.push(...config.scopeRetryChecks);
+}
 writeFileSync(join(output, "checks.json"), JSON.stringify(checks));
 if (config.mode === "invalid-check" && role === "client" && revision === config.versions[0]
     && scenario === "tools_call") {
@@ -245,7 +252,9 @@ assert.equal(oauth ? "oauth" : "ordinary", profile);
 assert.ok(revision === "2025-11-25" || revision === "2026-07-28");
 const legacyFailureMode = mode === "failures" && revision === "2025-11-25"
   && ["tools_call", "auth/pre-registration"].includes(scenario);
-if (rejection) {
+if (scenario === ${JSON.stringify(scopeRetryScenario)} && revision === "2026-07-28") {
+  process.stdout.write(${JSON.stringify(scopeRetryStdout)});
+} else if (rejection) {
   if (mode !== "rejection-invalid" || codec === "default") {
     console.log("limb-client-expected-oauth-rejection " + JSON.stringify({
       scenario, requestedProtocolVersion: revision,
@@ -346,6 +355,7 @@ async function session(t, mode = "valid", modernOAuth = false) {
   const inventories = Object.fromEntries(versions.map((revision) => [revision, {
     ...inventory,
     client: mode.startsWith("rejection") ? ["tools_call", rejectionScenario]
+      : mode.startsWith("scope-retry") ? ["tools_call", scopeRetryScenario]
       : mode === "migration" ? ["tools_call", migrationScenario]
       : modernOAuth && revision === versions[1] ? [...inventory.client, ...modernOAuthScenarios] : inventory.client,
   }]));
@@ -369,7 +379,11 @@ async function session(t, mode = "valid", modernOAuth = false) {
       "",
     ].join("\n")];
   }));
-  const config = { mode, calls, inventory: inventories, versions, expected, frozen, rejectionScenario, rejectionVerdict };
+  const scopeRetryChecks = mode.startsWith("scope-retry") ? scopeRetryTrace(mode === "scope-retry-short" ? 2 : 3) : [];
+  const config = {
+    mode, calls, inventory: inventories, versions, expected, frozen, rejectionScenario, rejectionVerdict,
+    scopeRetryScenario, scopeRetryChecks,
+  };
   const archive = async (path, source, options) => {
     await writeFile(join(root, path), source, options);
     return { path, sha256: digest(source) };
@@ -404,7 +418,12 @@ async function session(t, mode = "valid", modernOAuth = false) {
     commit,
     environment: { os: process.platform, osVersion: "local", arch: process.arch, swift: "6.3", node: process.version },
     runner, fixtures, jobs: 4, timeoutMs: 2000,
-    oracles: identities.map((identity) => ({ ...identity, expectedChecks: [expected] })),
+    oracles: identities.map((identity) => ({
+      ...identity,
+      expectedChecks: identity.scenario === scopeRetryScenario && identity.revision === versions[1]
+        ? scopeRetryChecks.filter(({ status }) => status === "SUCCESS").map(({ id, name }) => ({ id, name }))
+        : [expected],
+    })),
   };
   const input = join(root, "receipt.json");
   const output = join(root, "new output");
@@ -721,6 +740,43 @@ test("requires the stock rejection output to match the observed fixture output b
   }
   assert.ok(report.matrix.filter((row) => !isRejection(row)).every(({ status }) => status === "passed"));
 });
+
+test("qualifies scope retry early completion only for the modern client route", async (t) => {
+  const s = await session(t, "scope-retry");
+  const exitCode = await s.run();
+  const report = await readJSON(join(s.output, "report.json"));
+  const rows = report.matrix.filter(({ role, scenario }) => role === "client" && scenario === scopeRetryScenario);
+  assert.equal(rows.length, versions.length * codecs.length);
+  for (const row of rows) {
+    const modern = row.revision === versions[1];
+    assert.equal(row.wireRequired, !modern, `${row.revision}/${row.codec} wire requirement`);
+    assert.equal(row.wireRevision, modern ? null : row.revision);
+    assert.equal(row.status, "passed", row.reason);
+  }
+  assert.equal(exitCode, 0);
+});
+
+for (const mode of ["scope-retry-short", "scope-retry-stdout"]) {
+  test(`rejects ${mode} despite clean stock exit and successful verdict`, async (t) => {
+    const s = await session(t, mode);
+    await s.run(1);
+    const report = await readJSON(join(s.output, "report.json"));
+    const metrics = await readJSON(join(s.output, "stock-metrics.json"));
+    const isModernScope = ({ revision, role, scenario }) => revision === versions[1]
+      && role === "client" && scenario === scopeRetryScenario;
+    const rows = report.matrix.filter(isModernScope);
+    assert.equal(rows.length, codecs.length);
+    for (const row of rows) {
+      assert.ok(["failed", "unverified"].includes(row.status), JSON.stringify(row));
+      assert.equal(row.wireRequired, false);
+      assert.equal(row.wireRevision, null);
+      const stock = metrics.results.find((result) => isModernScope(result) && result.codec === row.codec);
+      assert.equal(stock.exitCode, 0);
+      assert.equal(stock.stockPassed, true);
+    }
+    assert.ok(report.matrix.filter((row) => !isModernScope(row)).every(({ status }) => status === "passed"));
+  });
+}
 
 test("routes issuer migration by revision and requires more than negotiation and stock success", async (t) => {
   const s = await session(t, "migration");
