@@ -1,6 +1,39 @@
 public import LimbCore
 import Synchronization
 
+package protocol HTTPFrameSink: FrameSink {
+    var permitsAuthorizedDispatch: Bool { get }
+    func enqueueResponse(_ frame: [UInt8], id: RequestID, preAdmissionRejection: Bool)
+    func enqueueAcknowledgment(_ frame: [UInt8], id: RequestID) -> Bool
+}
+
+extension HTTPFrameSink {
+    package var permitsAuthorizedDispatch: Bool { true }
+}
+
+/// The output owned by a single request on a legacy HTTP session.
+package protocol LegacyHTTPResponder: AnyObject, Sendable {
+    var isAwaitingLegacyReply: Bool { get }
+    func operationOrigin(for id: RequestID) -> OperationSnapshot?
+    func completeLegacyReply(_ frame: [UInt8], profile: RevisionProfile?) -> Bool
+    func enqueueLegacyEvent(_ frame: [UInt8], replacesProgress: Bool) -> Bool
+    func enqueueLegacyBatchEvent(_ frame: [UInt8], id: RequestID, replacesProgress: Bool) -> Bool
+    func isAwaitingLegacyBatchMember(_ id: RequestID) -> Bool
+    var maxLegacyBatchFrameBytes: Int { get }
+    func completeLegacyBatch(_ frame: [UInt8]?)
+    func failLegacyBatch()
+}
+
+extension LegacyHTTPResponder {
+    package func operationOrigin(for id: RequestID) -> OperationSnapshot? { nil }
+    package func enqueueLegacyEvent(_ frame: [UInt8], replacesProgress: Bool) -> Bool { false }
+    package func enqueueLegacyBatchEvent(_ frame: [UInt8], id: RequestID, replacesProgress: Bool) -> Bool { false }
+    package func isAwaitingLegacyBatchMember(_ id: RequestID) -> Bool { false }
+    package var maxLegacyBatchFrameBytes: Int { 0 }
+    package func completeLegacyBatch(_ frame: [UInt8]?) {}
+    package func failLegacyBatch() {}
+}
+
 /// The protocol engine for one connection: a stdio process, a socket, or one HTTP exchange.
 ///
 /// A transport feeds it complete frames, in order, from a single reader, and the engine puts
@@ -27,12 +60,26 @@ public final class Connection: Sendable {
     let server: Server
     let sink: any FrameSink
     private let configuration: ServerConfiguration
+    private let authenticatedPrincipal: String?
+    private let httpSink: (any HTTPFrameSink)?
+    private let legacyHTTP: Bool
+    private let legacyPostSSE: Bool
+    private let legacyBackgroundEvents: (@Sendable ([UInt8], LegacyBackgroundOrigin?) -> Bool)?
     private let state = Mutex(State())
 
-    init(server: Server, sink: any FrameSink) {
+    init(
+        server: Server, sink: any FrameSink, authenticatedPrincipal: String?,
+        legacyHTTP: Bool = false, legacyPostSSE: Bool = false,
+        legacyBackgroundEvents: (@Sendable ([UInt8], LegacyBackgroundOrigin?) -> Bool)? = nil
+    ) {
         self.server = server
         self.sink = sink
         configuration = server.configuration
+        self.authenticatedPrincipal = authenticatedPrincipal
+        httpSink = sink as? any HTTPFrameSink
+        self.legacyHTTP = legacyHTTP
+        self.legacyPostSSE = legacyPostSSE
+        self.legacyBackgroundEvents = legacyBackgroundEvents
     }
 
 
@@ -44,27 +91,47 @@ public final class Connection: Sendable {
 
     // MARK: State
 
-    private struct LegacySession {
+    private struct LegacySession: Sendable {
+        let identity = LegacySessionIdentity()
         var profile: RevisionProfile
         var capabilities: ClientCapabilities
         var clientInfo: Implementation
         var initialized = false
         var logLevel: LoggingLevel?
         var resourceSubscriptions: Set<ExactString> = []
+        var subscriptionOrigins: [ExactString: OperationSnapshot] = [:]
         /// The capabilities the `initialize` result announced. They hold for the whole session:
         /// a client that negotiated tools may ask for the list after the last tool is gone.
-        var negotiated: Set<Capability> = []
-    }
-
-    /// A group of methods the server offers only when it has something of that kind.
-    private enum Capability: Sendable {
-        case tools, resources, prompts, completions
+        let negotiated: Set<ServerCapability>
     }
 
     private enum Responder {
         case direct
+        case legacyHTTP(any LegacyHTTPResponder)
         /// The response becomes one element of a JSON-RPC batch reply.
         case batch(BatchCollector, Int)
+
+        var legacyOwner: (any LegacyHTTPResponder)? {
+            switch self {
+            case .direct: nil
+            case .legacyHTTP(let owner): owner
+            case .batch(let collector, _): collector.legacyOwner
+            }
+        }
+
+        func canRespond(to id: RequestID) -> Bool {
+            switch self {
+            case .direct: true
+            case .legacyHTTP(let owner): owner.isAwaitingLegacyReply
+            case .batch(let collector, _): collector.legacyOwner?.isAwaitingLegacyBatchMember(id) ?? true
+            }
+        }
+    }
+
+    private struct Reply: Sendable {
+        let frame: [UInt8]
+        /// Installed only when this initialize result, rather than a replacement error, is queued.
+        var session: LegacySession? = nil
     }
 
     private struct Inflight {
@@ -79,7 +146,9 @@ public final class Connection: Sendable {
     /// A request this side sent to the client and the call it was sent for.
     private struct ClientRequest {
         let continuation: CheckedContinuation<JSONValue, any Error>
+        let callerID: RequestID
         let callerSerial: UInt64
+        let owner: (any LegacyHTTPResponder)?
     }
 
     private struct Subscription {
@@ -110,7 +179,7 @@ public final class Connection: Sendable {
         /// The peer is gone: a grace period, under way or to come, is over.
         var graceEnded = false
         /// The wait of `close` for requests in flight, which `endGracePeriod` cuts short.
-        var graceWaiter: Int?
+        var graceWaiters: Set<Int> = []
         var oversizedFrames = 0
         var overflowed = false
         var reportedDroppedLogs = false
@@ -123,9 +192,11 @@ public final class Connection: Sendable {
         var subscribedResourceBytes = 0
         /// Events that arrived while the peer was not reading. Each is kept once and sent when
         /// there is room again: "the list changed" said once is as good as said a thousand times.
-        var deferredEvents: [ServerEvent] = []
-        var deferredKeys: Set<EventKey> = []
-        var flushingDeferredEvents = false
+        var deferredEvents: [DeferredEvent?] = []
+        var deferredHead = 0
+        var deferredIndices: [EventKey: Int] = [:]
+        var activeDelivery: EventDelivery?
+        var flushTask: Task<Void, Never>?
     }
 
     // MARK: Receiving
@@ -133,6 +204,10 @@ public final class Connection: Sendable {
     /// Handles one frame. Call from a single reader, in arrival order; returns before any
     /// handler has run.
     public func receive(_ frame: Span<UInt8>) {
+        guard frame.count <= configuration.budgets.maxFrameBytes else {
+            _ = receivedOversizedFrame()
+            return
+        }
         let value: JSONValue
         do {
             value = try JSON.parse(frame, options: configuration.parseOptions)
@@ -141,7 +216,7 @@ public final class Connection: Sendable {
             return
         }
         if case .array(let items) = value {
-            receiveBatch(items, bytes: frame.count)
+            receiveBatch(items)
         } else {
             dispatch(value, responder: .direct, bytes: frame.count)
         }
@@ -151,11 +226,174 @@ public final class Connection: Sendable {
         receive(frame.span)
     }
 
+    /// An HTTP transport has validated the request envelope and standard headers.
+    /// Tool header validation and dispatch use the same immutable registry snapshot.
+    package func receiveHTTP(
+        id: RequestID, method: String, params: JSONObject, bytes: Int,
+        snapshot: RegistrySnapshot? = nil, access: RequestAccessContext? = nil,
+        validateToolHeaders: ([HTTPToolHeader]) -> MCPError?
+    ) -> MCPError? {
+        let registry = snapshot ?? server.snapshot
+        if method == "tools/call", let name = params["name"]?.stringValue,
+            let headers = registry.tool(named: name)?.httpHeaders, !headers.isEmpty,
+            let mismatch = validateToolHeaders(headers)
+        {
+            return mismatch
+        }
+        handleRequest(id: id, method: method, params: params, responder: .direct, bytes: bytes, registry: registry, access: access)
+        return nil
+    }
+
+    package func receiveLegacyHTTP(
+        id: RequestID, method: String, params: JSONObject, bytes: Int, responder: any LegacyHTTPResponder,
+        registry: RegistrySnapshot? = nil, access: RequestAccessContext? = nil
+    ) {
+        guard responder.isAwaitingLegacyReply else { return }
+        handleRequest(id: id, method: method, params: params, responder: .legacyHTTP(responder), bytes: bytes, registry: registry, access: access)
+    }
+
+    package enum LegacyBatchMember: Sendable {
+        case request(id: RequestID, method: String, params: JSONObject, bytes: Int)
+        case invalid(id: RequestID?, error: MCPError)
+    }
+
+    package final class LegacyBatch: Sendable {
+        private let receive: @Sendable (Int, LegacyBatchMember) -> Void
+
+        fileprivate init(receive: @escaping @Sendable (Int, LegacyBatchMember) -> Void) {
+            self.receive = receive
+        }
+
+        package func submit(_ member: LegacyBatchMember, at index: Int) {
+            receive(index, member)
+        }
+    }
+
+    package func legacyHTTPBatch(
+        slots: Int, responder: any LegacyHTTPResponder,
+        registry: RegistrySnapshot? = nil, access: RequestAccessContext? = nil
+    ) -> LegacyBatch {
+        let collector = BatchCollector(slots: slots, budget: server.batchReplyBudget, legacyOwner: responder)
+        return LegacyBatch { [self] index, member in
+            let reply = Responder.batch(collector, index)
+            switch member {
+            case .request(let id, let method, let params, let bytes):
+                handleRequest(id: id, method: method, params: params, responder: reply, bytes: bytes, registry: registry, access: access)
+            case .invalid(let id, let error):
+                respond(Frame.error(id: id, error), id: id, reply)
+            }
+        }
+    }
+
+    package var acceptsLegacyHTTPBatch: Bool {
+        state.withLock { $0.legacy?.profile.acceptsBatch == true }
+    }
+
+    package var usesLegacyPostSSE: Bool {
+        state.withLock { $0.legacy.map { enablesLegacyPostSSE($0.profile) } ?? false }
+    }
+
+    package func retireLegacyHTTP() {
+        if legacyBackgroundEvents != nil { server.forgetBroadcasts(self) }
+        let abandoned = state.withLock { state in
+            state.closing = true
+            releaseResourcesLocked(state.legacy?.resourceSubscriptions ?? [], &state)
+            state.legacy = nil
+            let continuations = state.clientRequests.values.map(\.continuation)
+            state.clientRequests.removeAll()
+            return continuations
+        }
+        for continuation in abandoned { continuation.resume(throwing: CancellationError()) }
+    }
+
+    package struct LegacyReplyTicket: Sendable {
+        fileprivate let callerSerial: UInt64
+        fileprivate let owner: ObjectIdentifier
+        package let operation: OperationSnapshot
+    }
+
+    package func prepareLegacyHTTPResponses(_ ids: [RequestID]) -> [RequestID: LegacyReplyTicket]? {
+        state.withLock { state in
+            guard !state.closing, state.legacy?.initialized == true else { return nil }
+            var tickets: [RequestID: LegacyReplyTicket] = [:]
+            for id in ids {
+                guard case .number(let number) = id, let key = number.intValue,
+                      let request = state.clientRequests[key], let owner = request.owner,
+                      let caller = state.inflight[request.callerID], caller.serial == request.callerSerial,
+                      caller.responder.legacyOwner === owner, caller.responder.canRespond(to: request.callerID),
+                      let operation = owner.operationOrigin(for: request.callerID)
+                else { return nil }
+                tickets[id] = LegacyReplyTicket(
+                    callerSerial: request.callerSerial, owner: ObjectIdentifier(owner), operation: operation)
+            }
+            return tickets
+        }
+    }
+
+    package func receiveLegacyHTTPResponses(
+        _ responses: [(RequestID, Result<JSONValue, MCPError>)],
+        authorized: [RequestID: LegacyReplyTicket]? = nil, isLive: @Sendable () -> Bool
+    ) -> Bool {
+        let pending: [(ClientRequest, Result<JSONValue, MCPError>)]? = state.withLock { state in
+            guard !state.closing, state.legacy?.initialized == true else { return nil }
+            let matched = responses.compactMap { id, outcome -> (Int, ClientRequest, Result<JSONValue, MCPError>)? in
+                guard case .number(let number) = id, let key = number.intValue,
+                    let request = state.clientRequests[key], let owner = request.owner,
+                    let caller = state.inflight[request.callerID], caller.serial == request.callerSerial,
+                    caller.responder.legacyOwner === owner, caller.responder.canRespond(to: request.callerID)
+                else { return nil }
+                if let authorized {
+                    guard let ticket = authorized[id], ticket.callerSerial == request.callerSerial,
+                          ticket.owner == ObjectIdentifier(owner)
+                    else { return nil }
+                }
+                return (key, request, outcome)
+            }
+            if authorized != nil, matched.count != responses.count { return nil }
+            // Check the generation after writer eligibility, before removing any correlation.
+            guard isLive() else { return nil }
+            return matched.map { key, request, outcome in
+                state.clientRequests[key] = nil
+                return (request, outcome)
+            }
+        }
+        guard let pending else { return false }
+        for (request, outcome) in pending { request.continuation.resume(with: outcome.mapError { $0 as any Error }) }
+        return true
+    }
+
+    package func acknowledgeLegacyHTTP(whileCurrent isCurrent: @Sendable () -> Bool = { true }) -> Bool {
+        state.withLock { state in
+            guard !state.closing, state.legacy != nil, isCurrent() else { return false }
+            state.legacy?.initialized = true
+            return true
+        }
+    }
+
+    package func cancelLegacyHTTP(id: RequestID, responder: any LegacyHTTPResponder) {
+        Task.detached { [self] in cancel(id, legacyOwner: responder) }
+    }
+
+    package func cancelLegacyHTTP(ids: [RequestID], responder: any LegacyHTTPResponder) {
+        for id in ids { cancelLegacyHTTP(id: id, responder: responder) }
+    }
+
+    /// Close the exchange without waiting on a handler. The gate keeps ownership of any
+    /// running slot until the handler finishes, even after its ID is withdrawn.
+    package func cancelHTTP(id: RequestID) {
+        state.withLock { $0.closing = true }
+        // Cancelling a task can run user-supplied cancellation callbacks synchronously.
+        Task.detached { [self] in
+            cancel(id)
+            server.forget(self)
+        }
+    }
+
     /// The transport saw a frame larger than the budget. Returns `false` when the connection
     /// should be dropped: a second oversized frame is not an accident.
     public func receivedOversizedFrame() -> Bool {
         let count = state.withLock { state in
-            state.oversizedFrames += 1
+            state.oversizedFrames = min(2, state.oversizedFrames + 1)
             return state.oversizedFrames
         }
         sendFromReader(
@@ -167,7 +405,7 @@ public final class Connection: Sendable {
     /// should stop reading and close.
     public var hasOverflowed: Bool { state.withLock { $0.overflowed } }
 
-    private func receiveBatch(_ items: [JSONValue], bytes: Int) {
+    private func receiveBatch(_ items: [JSONValue]) {
         // Batches exist only in 2025-03-26, which makes them mandatory; later revisions removed them.
         guard let legacy = state.withLock({ $0.legacy }), legacy.profile.acceptsBatch else {
             sendFromReader(Frame.error(id: nil, .invalidRequest("JSON-RPC batches are not supported by this protocol revision")))
@@ -197,18 +435,20 @@ public final class Connection: Sendable {
         }
         guard expecting.contains(true) else {
             // Nothing in the batch calls for an answer, so there is no reply at all.
-            for item in items { dispatch(item, responder: .direct, bytes: bytes / items.count) }
+            for item in items { dispatch(item, responder: .direct, bytes: 0) }
             return
         }
-        let collector = BatchCollector(slots: expecting.count { $0 })
+        let collector = BatchCollector(slots: expecting.count { $0 }, budget: server.batchReplyBudget)
         var slot = 0
-        let share = bytes / items.count
         for (index, item) in items.enumerated() {
             if expecting[index] {
-                dispatch(item, responder: .batch(collector, slot), bytes: share)
+                // The scheduler retains this member independently of its siblings.
+                var writer = JSONWriter()
+                writer.write(item)
+                dispatch(item, responder: .batch(collector, slot), bytes: writer.bytes.count)
                 slot += 1
             } else {
-                dispatch(item, responder: .direct, bytes: share)
+                dispatch(item, responder: .direct, bytes: 0)
             }
         }
     }
@@ -226,7 +466,9 @@ public final class Connection: Sendable {
                 if let id = error.id { _ = failClientRequest(id, .internalError("the peer sent a malformed response")) }
                 report(.malformedReply, "ignored a malformed reply: \(error.error.message)")
                 respondWithNothing(responder)
-            } else if let id = error.id, failClientRequest(id, .internalError("the peer sent a malformed response")) {
+            } else if error.isAmbiguous, let id = error.id,
+                failClientRequest(id, .internalError("the peer sent a malformed response"))
+            {
                 // The id names a request this side sent, so the message is a reply to it, however
                 // broken. Answering it would put a stray response under one of the peer's own ids.
                 report(.malformedReply, "ignored a malformed reply to request \(peerText(id.description)): \(error.error.message)")
@@ -244,7 +486,7 @@ public final class Connection: Sendable {
         case .request(let id, _, _) where withinIDLimit(id) == nil:
             // Every answer echoes the id; bounding it keeps every error the reader builds small.
             let limit = configuration.budgets.maxRequestIDBytes
-            respond(Frame.error(id: nil, .invalidRequest("the request id is longer than \(limit) bytes")), id: nil, responder)
+            respond(Frame.error(id: nil, .invalidRequest("the request id exceeds the \(limit)-byte limit after JSON encoding")), id: nil, responder)
         case .request(let id, let method, let params):
             handleRequest(id: id, method: method, params: params, responder: responder, bytes: bytes)
         case .notification(let method, let params):
@@ -259,7 +501,13 @@ public final class Connection: Sendable {
     /// Decides how to serve a request from how it presents itself: per-request metadata means
     /// modern; otherwise the connection's `initialize` session, if there is one.
     private func resolvePeer(method: String, meta: JSONObject) throws(MCPError) -> Peer {
-        if let versionValue = meta[MetaKey.protocolVersion] {
+        if method == "server/discover", !configuration.legacyVersions.isEmpty,
+            !configuration.supportedVersions.contains(where: { RevisionProfile.profile(for: $0)?.hasDiscover == true })
+        {
+            // A dual-era stdio client falls back to initialize on an unrecognized discovery method.
+            throw .methodNotFound(method)
+        }
+        if !legacyHTTP, let versionValue = meta[MetaKey.protocolVersion] {
             guard let requested = versionValue.stringValue else {
                 throw .invalidParams("_meta[\"\(MetaKey.protocolVersion)\"] must be a string")
             }
@@ -286,7 +534,7 @@ public final class Connection: Sendable {
         if let legacy = state.withLock({ $0.legacy }) {
             return Peer(
                 profile: legacy.profile, capabilities: legacy.capabilities, clientInfo: legacy.clientInfo,
-                logLevel: nil)
+                logLevel: nil, negotiatedServerCapabilities: legacy.negotiated, legacySession: legacy.identity)
         }
         if method == "ping", let version = configuration.legacyVersions.max(),
             let profile = RevisionProfile.profile(for: version)
@@ -302,9 +550,9 @@ public final class Connection: Sendable {
             data: ["supported": .array(versions.map(JSONValue.string))])
     }
 
-    private func initialize(id: RequestID, params: JSONObject, responder: Responder) {
-        let offered = configuration.legacyVersions
-        guard let newest = offered.max() else {
+    private func initialize(id: RequestID, params: JSONObject, responder: Responder, registry: RegistrySnapshot? = nil) {
+        let requested = params["protocolVersion"]?.stringValue.map(ProtocolVersion.init(rawValue:))
+        guard let profile = configuration.legacyProfile(offered: requested) else {
             let versions = configuration.supportedVersions.map(\.rawValue)
             let error = MCPError.invalidRequest(
                 "this server does not support the initialize handshake; supported protocol versions: "
@@ -312,25 +560,20 @@ public final class Connection: Sendable {
             respond(Frame.error(id: id, error), id: id, responder)
             return
         }
-        guard let requested = params["protocolVersion"]?.stringValue else {
+        guard requested != nil else {
             respond(Frame.error(id: id, .invalidParams("protocolVersion: missing required field")), id: id, responder)
             return
         }
-        // Legacy negotiation: echo the client's version if we speak it, otherwise offer our newest.
-        let asked = ProtocolVersion(rawValue: requested)
-        let version = offered.contains(asked) ? asked : newest
-        let profile = RevisionProfile.profile(for: version)!
-        let registry = server.snapshot
-        var session = LegacySession(
+        let negotiated = (registry ?? server.snapshot).legacyCapabilities
+        let session = LegacySession(
             profile: profile,
             capabilities: ClientCapabilities(raw: params["capabilities"]?.objectValue ?? JSONObject()),
-            clientInfo: Implementation(lenient: params["clientInfo"]))
-        session.negotiated = Self.capabilities(of: registry.contents)
+            clientInfo: Implementation(lenient: params["clientInfo"]), negotiated: negotiated)
         let frame = Frame.result(id: id) { writer in
             writer.beginObject()
-            writer.field("protocolVersion", version.rawValue)
+            writer.field("protocolVersion", profile.version.rawValue)
             writer.key("capabilities")
-            writeCapabilities(to: &writer, registry: registry)
+            writeCapabilities(to: &writer, capabilities: negotiated, profile: profile)
             writer.field("serverInfo", configuration.info, profile)
             writer.field("instructions", configuration.instructions)
             writer.endObject()
@@ -346,45 +589,47 @@ public final class Connection: Sendable {
             respond(Frame.error(id: id, .responseTooLarge(bytes: frame.count, limit: limit)), id: id, responder)
             return
         }
-        if case .direct = responder, !isSmall(frame), sink.isOverBudget {
-            sendSmall(overloadAnswer(id: id))
-            return
-        }
-        // A repeated initialize renegotiates: cloud bridges keep one stdio process across sessions.
-        state.withLock { state in
-            releaseResourcesLocked(state.legacy?.resourceSubscriptions ?? [], &state)
-            state.legacy = session
-            dropUnwantedEventsLocked(&state)
-        }
-        respond(frame, id: id, responder)
+        respond(frame, id: id, responder, session: session)
     }
 
-    private func writeCapabilities(to writer: inout JSONWriter, registry: RegistrySnapshot) {
-        let contents = registry.contents
+    private func installLegacySessionLocked(_ session: LegacySession, _ state: inout State) {
+        guard !state.closing else { return }
+        // A successful repeated initialize renegotiates and releases the old subscriptions.
+        releaseResourcesLocked(state.legacy?.resourceSubscriptions ?? [], &state)
+        state.legacy = session
+        dropUnwantedEventsLocked(&state)
+    }
+
+    private func writeCapabilities(
+        to writer: inout JSONWriter, capabilities: Set<ServerCapability>, profile: RevisionProfile
+    ) {
+        let hasBackgroundEvents = !legacyHTTP || enablesLegacyBackgroundSSE(profile)
         writer.beginObject()
-        if !contents.tools.isEmpty {
+        if capabilities.contains(.tools) {
             writer.key("tools")
             writer.beginObject()
-            writer.field("listChanged", true)
+            if hasBackgroundEvents { writer.field("listChanged", true) }
             writer.endObject()
         }
-        if !contents.resources.isEmpty || !contents.templates.isEmpty {
+        if capabilities.contains(.resources) {
             writer.key("resources")
             writer.beginObject()
-            writer.field("subscribe", true)
-            writer.field("listChanged", true)
+            if hasBackgroundEvents { writer.field("subscribe", true) }
+            if hasBackgroundEvents { writer.field("listChanged", true) }
             writer.endObject()
         }
-        if !contents.prompts.isEmpty {
+        if capabilities.contains(.prompts) {
             writer.key("prompts")
             writer.beginObject()
-            writer.field("listChanged", true)
+            if hasBackgroundEvents { writer.field("listChanged", true) }
             writer.endObject()
         }
-        writer.key("logging")
-        writer.beginObject()
-        writer.endObject()
-        if Self.offersCompletions(contents) {
+        if !legacyHTTP || enablesLegacyPostSSE(profile) {
+            writer.key("logging")
+            writer.beginObject()
+            writer.endObject()
+        }
+        if capabilities.contains(.completions) {
             writer.key("completions")
             writer.beginObject()
             writer.endObject()
@@ -392,25 +637,42 @@ public final class Connection: Sendable {
         writer.endObject()
     }
 
+    private func enablesLegacyPostSSE(_ profile: RevisionProfile) -> Bool {
+        legacyPostSSE && profile.era == .legacy
+    }
+
+    private func enablesLegacyBackgroundSSE(_ profile: RevisionProfile) -> Bool {
+        legacyBackgroundEvents != nil && profile.legacySubscriptions
+    }
+
     // MARK: Requests
 
-    private func handleRequest(id: RequestID, method: String, params: JSONObject, responder: Responder, bytes: Int) {
-        if state.withLock({ $0.closing }) {
+    private func handleRequest(
+        id: RequestID, method: String, params: JSONObject, responder: Responder, bytes: Int,
+        registry: RegistrySnapshot? = nil, access: RequestAccessContext? = nil
+    ) {
+        if state.withLock({ $0.closing }) || httpSink?.permitsAuthorizedDispatch == false || !responder.canRespond(to: id) {
             respondWithNothing(responder)
             return
         }
         if method == "initialize" {
-            initialize(id: id, params: params, responder: responder)
+            if case .batch = responder {
+                respond(Frame.error(id: id, .invalidRequest("initialize must be sent on its own")), id: id, responder)
+                return
+            }
+            initialize(id: id, params: params, responder: responder, registry: registry)
             return
         }
         let meta = params["_meta"]?.objectValue ?? JSONObject()
-        let peer: Peer
+        var resolvedPeer: Peer
         do {
-            peer = try resolvePeer(method: method, meta: meta)
+            resolvedPeer = try resolvePeer(method: method, meta: meta)
         } catch {
-            respond(Frame.error(id: id, error), id: id, responder)
+            respond(Frame.error(id: id, error), id: id, responder, preAdmissionRejection: true)
             return
         }
+        resolvedPeer.access = access
+        let peer = resolvedPeer
         let profile = peer.profile
         do {
             if case .batch = responder, !profile.acceptsBatch {
@@ -420,65 +682,86 @@ public final class Connection: Sendable {
                 throw MCPError.invalidRequest(
                     "JSON-RPC batches are not part of protocol revision \(profile.version.rawValue)")
             }
-            try requireCapability(for: method, era: profile.era)
+            try requireCapability(for: method, peer: peer, registry: registry)
             switch method {
             case "ping":
                 guard profile.hasPing else { throw MCPError.methodNotFound(method) }
                 respond(resultFrame(id: id, peer: peer) { _ in }, id: id, responder)
             case "server/discover":
                 guard profile.hasDiscover else { throw MCPError.methodNotFound(method) }
-                discover(id: id, peer: peer, responder: responder)
+                discover(id: id, peer: peer, responder: responder, registry: registry ?? server.snapshot)
             case "tools/list":
-                try list(.tools, id: id, params: params, peer: peer, responder: responder)
+                try list(.tools, id: id, params: params, peer: peer, responder: responder, registry: registry)
             case "resources/list":
-                try list(.resources, id: id, params: params, peer: peer, responder: responder)
+                try list(.resources, id: id, params: params, peer: peer, responder: responder, registry: registry)
             case "resources/templates/list":
-                try list(.templates, id: id, params: params, peer: peer, responder: responder)
+                try list(.templates, id: id, params: params, peer: peer, responder: responder, registry: registry)
             case "prompts/list":
-                try list(.prompts, id: id, params: params, peer: peer, responder: responder)
+                try list(.prompts, id: id, params: params, peer: peer, responder: responder, registry: registry)
             case "tools/call":
-                try callTool(id: id, params: params, meta: meta, peer: peer, responder: responder, bytes: bytes)
+                try callTool(
+                    id: id, params: params, meta: meta, peer: peer, responder: responder, bytes: bytes,
+                    registry: registry ?? server.snapshot)
             case "resources/read":
-                try readResource(id: id, params: params, meta: meta, peer: peer, responder: responder, bytes: bytes)
+                try readResource(
+                    id: id, params: params, meta: meta, peer: peer, responder: responder, bytes: bytes,
+                    registry: registry ?? server.snapshot)
             case "prompts/get":
-                try getPrompt(id: id, params: params, meta: meta, peer: peer, responder: responder, bytes: bytes)
+                try getPrompt(
+                    id: id, params: params, meta: meta, peer: peer, responder: responder, bytes: bytes,
+                    registry: registry ?? server.snapshot)
             case "completion/complete":
-                try complete(id: id, params: params, meta: meta, peer: peer, responder: responder, bytes: bytes)
+                try complete(
+                    id: id, params: params, meta: meta, peer: peer, responder: responder, bytes: bytes,
+                    registry: registry ?? server.snapshot)
             case "logging/setLevel":
-                guard profile.hasLoggingSetLevel else { throw MCPError.methodNotFound(method) }
+                guard profile.hasLoggingSetLevel, !legacyHTTP || enablesLegacyPostSSE(profile) else { throw MCPError.methodNotFound(method) }
                 guard let name = params["level"]?.stringValue, let level = LoggingLevel(rawValue: name) else {
                     throw MCPError.invalidParams("level: not a recognized log level")
                 }
-                state.withLock { $0.legacy?.logLevel = level }
-                respond(resultFrame(id: id, peer: peer) { _ in }, id: id, responder)
+                if !legacyHTTP { state.withLock { $0.legacy?.logLevel = level } }
+                respond(
+                    resultFrame(id: id, peer: peer) { _ in }, id: id, responder,
+                    legacyHTTPLogLevel: legacyHTTP ? level : nil)
             case "resources/subscribe", "resources/unsubscribe":
-                guard profile.legacySubscriptions else { throw MCPError.methodNotFound(method) }
+                guard profile.legacySubscriptions, !legacyHTTP || enablesLegacyBackgroundSSE(profile) else {
+                    throw MCPError.methodNotFound(method)
+                }
                 let uri: String
                 do { uri = try params.required("uri") } catch { throw MCPError.invalidParams(error) }
                 let budgets = configuration.budgets
-                let accepted: Bool = state.withLock { state in
-                    guard state.legacy != nil else { return true }
+                let refusal: MCPError? = state.withLock { state in
+                    guard state.legacy?.negotiated.contains(.resources) == true else { return .methodNotFound(method) }
                     let key = ExactString(uri)
                     if method == "resources/unsubscribe" {
                         if state.legacy?.resourceSubscriptions.remove(key) != nil {
+                            state.legacy?.subscriptionOrigins[key] = nil
                             releaseResourcesLocked([key], &state)
                             dropUnwantedEventsLocked(&state)
                         }
-                        return true
+                        return nil
                     }
-                    if state.legacy?.resourceSubscriptions.contains(key) == true { return true }
-                    guard resourcesFitLocked([key], state, budgets) else { return false }
+                    if let operation = responder.legacyOwner?.operationOrigin(for: id) {
+                        if state.legacy?.resourceSubscriptions.contains(key) == true {
+                            state.legacy?.subscriptionOrigins[key] = operation
+                            return nil
+                        }
+                    } else if state.legacy?.resourceSubscriptions.contains(key) == true { return nil }
+                    guard resourcesFitLocked([key], state, budgets) else {
+                        return .overloaded("too many resource subscriptions on this connection")
+                    }
                     state.legacy?.resourceSubscriptions.insert(key)
+                    state.legacy?.subscriptionOrigins[key] = responder.legacyOwner?.operationOrigin(for: id)
                     retainResourcesLocked([key], &state)
-                    return true
+                    return nil
                 }
-                guard accepted else { throw MCPError.overloaded("too many resource subscriptions on this connection") }
+                if let refusal { throw refusal }
                 respond(resultFrame(id: id, peer: peer) { _ in }, id: id, responder)
             case "subscriptions/listen":
                 guard profile.hasSubscriptionsListen else { throw MCPError.methodNotFound(method) }
                 try listen(id: id, params: params, responder: responder)
             default:
-                guard let handler = server.snapshot.contents.methods[ExactString(method)] else {
+                guard let handler = (registry ?? server.snapshot).contents.methods[ExactString(method)] else {
                     throw MCPError.methodNotFound(method)
                 }
                 admit(id: id, method: method, bytes: bytes, responder: responder) { [self] serial in
@@ -488,15 +771,13 @@ public final class Connection: Sendable {
                     do {
                         var result = try await handler(params, context)
                         let userMeta = result.removeValue(forKey: "_meta")?.objectValue
-                        // A custom method may name its own result type (extensions are allowed to
-                        // add values); it replaces the default instead of appearing twice.
-                        var resultType = "complete"
-                        if peer.profile.resultTypeRequired,
-                            let custom = result.removeValue(forKey: "resultType")?.stringValue
+                        if peer.profile.resultTypeRequired, let type = result.removeValue(forKey: "resultType"),
+                            type != .string("complete")
                         {
-                            resultType = custom
+                            report(.handlerFailed, "\(diagnosticRequest(method, id: id)) returned an unsupported resultType")
+                            return Frame.error(id: id, .internalError())
                         }
-                        return resultFrame(id: id, peer: peer, userMeta: userMeta, resultType: resultType) { writer in
+                        return resultFrame(id: id, peer: peer, userMeta: userMeta) { writer in
                             for (key, value) in result {
                                 writer.key(key)
                                 writer.write(value)
@@ -508,24 +789,30 @@ public final class Connection: Sendable {
                 }
             }
         } catch {
-            respond(Frame.error(id: id, error as? MCPError ?? .internalError()), id: id, responder)
+            respond(
+                Frame.error(id: id, error as? MCPError ?? .internalError()), id: id, responder,
+                preAdmissionRejection: true)
         }
     }
 
-    private func discover(id: RequestID, peer: Peer, responder: Responder) {
-        let registry = server.snapshot
+    private func discover(id: RequestID, peer: Peer, responder: Responder, registry: RegistrySnapshot) {
+        let capabilities = httpSink == nil ? registry.modernCapabilities : registry.httpCapabilities
         let frame = resultFrame(id: id, peer: peer, cache: configuration.listCache) { writer in
             writer.field("supportedVersions", configuration.supportedVersions.map(\.rawValue))
             writer.key("capabilities")
-            writeCapabilities(to: &writer, registry: registry)
+            writeCapabilities(to: &writer, capabilities: capabilities, profile: peer.profile)
             writer.field("instructions", configuration.instructions)
         }
         respond(frame, id: id, responder)
     }
 
-    private func list(_ kind: ListKind, id: RequestID, params: JSONObject, peer: Peer, responder: Responder) throws {
-        let registry = server.snapshot
-        let total = registry.count(of: kind)
+    private func list(
+        _ kind: ListKind, id: RequestID, params: JSONObject, peer: Peer, responder: Responder,
+        registry capturedRegistry: RegistrySnapshot? = nil
+    ) throws {
+        let registry = capturedRegistry ?? server.snapshot
+        let httpTools = httpSink != nil && kind == .tools ? registry.httpTools : nil
+        let total = httpTools?.count ?? registry.count(of: kind)
         var offset = 0
         if let cursor = params["cursor"], !cursor.isNull {
             guard let pageSize = configuration.pageSize, let text = cursor.stringValue,
@@ -536,8 +823,10 @@ public final class Connection: Sendable {
         }
         guard let pageSize = configuration.pageSize else {
             // The common case: the whole list, encoded once per revision and reused.
-            let encoded = registry.encodedList(kind, profile: peer.profile) {
-                encodeList(kind, registry: registry, range: 0..<total, nextCursor: nil, profile: peer.profile)
+            let encoded = registry.encodedList(kind, profile: peer.profile, httpTools: httpTools != nil) {
+                encodeList(
+                    kind, registry: registry, range: 0..<total, nextCursor: nil,
+                    profile: peer.profile, httpTools: httpTools)
             }
             respond(Frame.result(id: id, encodedResult: encoded), id: id, responder)
             return
@@ -546,7 +835,7 @@ public final class Connection: Sendable {
         let encoded = encodeList(
             kind, registry: registry, range: offset..<end,
             nextCursor: end < total ? Self.cursor(for: kind, offset: end) : nil,
-            profile: peer.profile)
+            profile: peer.profile, httpTools: httpTools)
         respond(Frame.result(id: id, encodedResult: encoded), id: id, responder)
     }
 
@@ -579,12 +868,10 @@ public final class Connection: Sendable {
     /// Methods of a capability the server does not advertise do not exist for the client: the
     /// specification answers them with "method not found", the same as an unknown method.
     ///
-    /// "Advertised" means what the server has now. For a session opened with `initialize` it
-    /// also means what that handshake announced: those capabilities were negotiated for the
-    /// session and do not lapse when the last tool or prompt is removed — `list_changed` invites
-    /// the client to ask again, and the answer is then an empty list, not an error.
-    private func requireCapability(for method: String, era: Era) throws(MCPError) {
-        let capability: Capability
+    /// Legacy sessions use the set announced at initialize. Modern clients can refresh any
+    /// list the server has offered, including one that has since become empty.
+    private func requireCapability(for method: String, peer: Peer, registry: RegistrySnapshot?) throws(MCPError) {
+        let capability: ServerCapability
         switch method {
         case "tools/list", "tools/call": capability = .tools
         case "resources/list", "resources/templates/list", "resources/read", "resources/subscribe",
@@ -594,33 +881,25 @@ public final class Connection: Sendable {
         case "completion/complete": capability = .completions
         default: return
         }
-        if Self.capabilities(of: server.snapshot.contents).contains(capability) { return }
-        if era == .legacy, state.withLock({ $0.legacy?.negotiated.contains(capability) ?? false }) { return }
-        throw .methodNotFound(method)
-    }
-
-    private static func capabilities(of contents: RegistryContents) -> Set<Capability> {
-        var result: Set<Capability> = []
-        if !contents.tools.isEmpty { result.insert(.tools) }
-        if !contents.resources.isEmpty || !contents.templates.isEmpty { result.insert(.resources) }
-        if !contents.prompts.isEmpty { result.insert(.prompts) }
-        if offersCompletions(contents) { result.insert(.completions) }
-        return result
-    }
-
-    private static func offersCompletions(_ contents: RegistryContents) -> Bool {
-        contents.prompts.contains(where: { $0.complete != nil }) || contents.templates.contains(where: { $0.complete != nil })
+        let advertised: Set<ServerCapability>
+        if peer.profile.era == .legacy {
+            advertised = peer.negotiatedServerCapabilities
+        } else {
+            let registry = registry ?? server.snapshot
+            advertised = httpSink == nil ? registry.modernCapabilities : registry.httpCapabilities
+        }
+        guard advertised.contains(capability) else { throw .methodNotFound(method) }
     }
 
     private func encodeList(
         _ kind: ListKind, registry: RegistrySnapshot, range: Range<Int>, nextCursor: String?,
-        profile: RevisionProfile
+        profile: RevisionProfile, httpTools: [ToolEntry]?
     ) -> [UInt8] {
         let contents = registry.contents
         var writer = JSONWriter(capacity: 1024)
         writer.beginObject()
         switch kind {
-        case .tools: writer.field("tools", contents.tools[range].map(\.definition), profile)
+        case .tools: writer.field("tools", (httpTools ?? contents.tools)[range].map(\.definition), profile)
         case .resources: writer.field("resources", contents.resources[range].map(\.definition), profile)
         case .templates: writer.field("resourceTemplates", contents.templates[range].map(\.definition), profile)
         case .prompts: writer.field("prompts", contents.prompts[range].map(\.definition), profile)
@@ -632,17 +911,19 @@ public final class Connection: Sendable {
     }
 
     private func callTool(
-        id: RequestID, params: JSONObject, meta: JSONObject, peer: Peer, responder: Responder, bytes: Int
+        id: RequestID, params: JSONObject, meta: JSONObject, peer: Peer, responder: Responder, bytes: Int,
+        registry: RegistrySnapshot
     ) throws {
         let name: String
         do { name = try params.required("name") } catch { throw MCPError.invalidParams(error) }
         // An unknown tool is a protocol error, not a tool execution error.
-        guard let tool = server.snapshot.tool(named: name) else {
+        guard let tool = registry.tool(named: name), httpSink == nil || tool.httpHeaders != nil else {
             throw MCPError.invalidParams("unknown tool \"\(name)\"")
         }
         let arguments: JSONObject
         switch params["arguments"] {
-        case .none, .some(.null): arguments = JSONObject()
+        case .none: arguments = JSONObject()
+        case .some(.null) where peer.profile.era == .legacy: arguments = JSONObject()
         case .some(.object(let object)): arguments = object
         case .some(let other): throw MCPError.invalidParams("arguments: expected object, got \(other.typeName)")
         }
@@ -668,6 +949,7 @@ public final class Connection: Sendable {
             let context = RequestContext(
                 requestID: id, method: "tools/call", peer: peer, meta: meta, connection: self, serial: serial,
                 inputState: input)
+            if isHTTPClosing || !responder.canRespond(to: id) { return nil }
             let outcome: Result<ToolResult, any Error>
             do {
                 outcome = .success(try await tool.handler(arguments, context))
@@ -700,36 +982,35 @@ public final class Connection: Sendable {
     }
 
     private func readResource(
-        id: RequestID, params: JSONObject, meta: JSONObject, peer: Peer, responder: Responder, bytes: Int
+        id: RequestID, params: JSONObject, meta: JSONObject, peer: Peer, responder: Responder, bytes: Int,
+        registry: RegistrySnapshot
     ) throws {
         let uri: String
         do { uri = try params.required("uri") } catch { throw MCPError.invalidParams(error) }
-        let registry = server.snapshot
-        let read: ResourceReader
-        var variables: [String: String] = [:]
-        var cache = configuration.resourceCache
-        if let resource = registry.resource(uri: uri) {
-            read = resource.read
-            cache = resource.cache ?? cache
-        } else {
-            var matched: TemplateEntry?
-            for template in registry.contents.templates {
-                if let found = template.template.match(uri) {
-                    matched = template
-                    variables = found
-                    break
+        let isContinuation = peer.profile.multiRoundTrip && (params.contains("requestState") || params.contains("inputResponses"))
+        admit(id: id, method: "resources/read", detail: uri, bytes: bytes, responder: responder) { [self] serial in
+            let read: ResourceReader
+            let variables: [String: String]
+            let cache: CachePolicy?
+            if let resource = registry.resource(uri: uri) {
+                read = resource.read
+                cache = resource.cache
+                variables = [:]
+            } else {
+                do throws(MCPError) {
+                    guard let (template, matches) = try matchTemplate(uri, in: registry.contents.templates) else {
+                        return Frame.error(id: id, MCPError(
+                            code: peer.profile.resourceNotFoundCode, message: "Resource not found", data: ["uri": .string(uri)]))
+                    }
+                    read = template.read
+                    cache = template.cache
+                    variables = matches
+                } catch {
+                    return Frame.error(id: id, error)
                 }
             }
-            guard let matched else {
-                // -32002 until 2025-11-25, -32602 from 2026-07-28: the code is a cell of the matrix.
-                throw MCPError(code: peer.profile.resourceNotFoundCode, message: "Resource not found", data: ["uri": .string(uri)])
-            }
-            read = matched.read
-            cache = matched.cache ?? cache
-        }
-        let request = ResourceRequest(uri: uri, variables: variables)
-        let policy = cache
-        admit(id: id, method: "resources/read", detail: uri, bytes: bytes, responder: responder) { [self] serial in
+            let request = ResourceRequest(uri: uri, variables: variables)
+            let policy = isContinuation ? CachePolicy(ttlMilliseconds: 0, scope: .private) : cache ?? configuration.resourceCache
             let input: InputState
             do throws(MCPError) {
                 input = try makeInputState(method: "resources/read", target: uri, arguments: .null, params: params, peer: peer)
@@ -739,6 +1020,7 @@ public final class Connection: Sendable {
             let context = RequestContext(
                 requestID: id, method: "resources/read", peer: peer, meta: meta, connection: self, serial: serial,
                 inputState: input)
+            if isHTTPClosing || !responder.canRespond(to: id) { return nil }
             let outcome: Result<[ResourceContents], any Error>
             do {
                 outcome = .success(try await read(request, context))
@@ -759,12 +1041,34 @@ public final class Connection: Sendable {
         }
     }
 
+    private func matchTemplate(
+        _ uri: String, in templates: [TemplateEntry], preferExactName: Bool = false
+    ) throws(MCPError) -> (TemplateEntry, [String: String])? {
+        guard uri.utf8.count <= URITemplate.maxURIBytes else { return nil }
+        var budget = URITemplate.matchingWorkLimit
+        if preferExactName {
+            let uriCount = uri.utf8.count
+            for template in templates {
+                let name = template.definition.uriTemplate
+                budget -= 1 + min(uriCount, name.utf8.count)
+                guard budget >= 0 else { throw MCPError.overloaded("resource template matching work limit exceeded") }
+                if name.isBytewiseEqual(to: uri) { return (template, [:]) }
+            }
+        }
+        let bytes = Array(uri.utf8)
+        for template in templates {
+            if let variables = try template.template.match(bytes, budget: &budget) { return (template, variables) }
+        }
+        return nil
+    }
+
     private func getPrompt(
-        id: RequestID, params: JSONObject, meta: JSONObject, peer: Peer, responder: Responder, bytes: Int
+        id: RequestID, params: JSONObject, meta: JSONObject, peer: Peer, responder: Responder, bytes: Int,
+        registry: RegistrySnapshot
     ) throws {
         let name: String
         do { name = try params.required("name") } catch { throw MCPError.invalidParams(error) }
-        guard let prompt = server.snapshot.prompt(named: name) else {
+        guard let prompt = registry.prompt(named: name) else {
             throw MCPError.invalidParams("unknown prompt \"\(name)\"")
         }
         var arguments: [String: String] = [:]
@@ -809,6 +1113,7 @@ public final class Connection: Sendable {
             let context = RequestContext(
                 requestID: id, method: "prompts/get", peer: peer, meta: meta, connection: self, serial: serial,
                 inputState: input)
+            if isHTTPClosing || !responder.canRespond(to: id) { return nil }
             let outcome: Result<PromptResult, any Error>
             do {
                 outcome = .success(try await prompt.handler(resolved, context))
@@ -831,70 +1136,61 @@ public final class Connection: Sendable {
     }
 
     private func complete(
-        id: RequestID, params: JSONObject, meta: JSONObject, peer: Peer, responder: Responder, bytes: Int
+        id: RequestID, params: JSONObject, meta: JSONObject, peer: Peer, responder: Responder, bytes: Int,
+        registry: RegistrySnapshot
     ) throws {
-        guard let reference = params["ref"]?.objectValue, let kind = reference["type"]?.stringValue else {
-            throw MCPError.invalidParams("ref: missing required field")
-        }
-        guard let argument = params["argument"]?.objectValue, let argumentName = argument["name"]?.stringValue,
-            let value = argument["value"]?.stringValue
-        else { throw MCPError.invalidParams("argument: expected an object with string \"name\" and \"value\"") }
-        let registry = server.snapshot
-        let handler: CompletionHandler?
-        switch kind {
-        case "ref/prompt":
-            guard let name = reference["name"]?.stringValue, let prompt = registry.prompt(named: name) else {
-                throw MCPError.invalidParams("ref: unknown prompt")
+        let invocation = try CompletionInvocation(params)
+        let request = invocation.request
+        let promptHandler: CompletionHandler?
+        switch invocation.target {
+        case .prompt(let name):
+            guard let prompt = registry.prompt(named: name) else { throw MCPError.invalidParams("ref: unknown prompt") }
+            guard let complete = prompt.complete else {
+                // There is no user code to schedule for this answer.
+                respond(completionFrame(id: id, peer: peer, CompletionResult(hasMore: false)), id: id, responder)
+                return
             }
-            handler = prompt.complete
-        case "ref/resource":
-            guard let uri = reference["uri"]?.stringValue else { throw MCPError.invalidParams("ref.uri: missing required field") }
-            // The template named exactly wins over one that merely matches the text of its name.
-            let templates = registry.contents.templates
-            guard
-                let template = templates.first(where: { $0.definition.uriTemplate.isBytewiseEqual(to: uri) })
-                    ?? templates.first(where: { $0.template.match(uri) != nil })
-            else { throw MCPError.invalidParams("ref: unknown resource template") }
-            handler = template.complete
-        default:
-            throw MCPError.invalidParams("ref.type: expected \"ref/prompt\" or \"ref/resource\"")
+            promptHandler = complete
+        case .resource:
+            promptHandler = nil
         }
-        var resolved: [String: String] = [:]
-        if case .object(let object) = params["context"]?["arguments"] {
-            for (key, value) in object { resolved[key] = value.stringValue }
-        }
-        guard let handler else {
-            // Nothing to suggest is a valid answer.
-            let frame = resultFrame(id: id, peer: peer) { writer in
-                writer.key("completion")
-                writer.beginObject()
-                writer.field("values", [String]())
-                writer.field("hasMore", false)
-                writer.endObject()
+        admit(id: id, method: "completion/complete", detail: request.argumentName, bytes: bytes, responder: responder) { [self] serial in
+            let handler: CompletionHandler?
+            switch invocation.target {
+            case .prompt:
+                handler = promptHandler
+            case .resource(let uri):
+                do throws(MCPError) {
+                    guard let (template, _) = try matchTemplate(uri, in: registry.contents.templates, preferExactName: true) else {
+                        return Frame.error(id: id, .invalidParams("ref: unknown resource template"))
+                    }
+                    handler = template.complete
+                } catch {
+                    return Frame.error(id: id, error)
+                }
             }
-            respond(frame, id: id, responder)
-            return
-        }
-        let request = CompletionRequest(argumentName: argumentName, value: value, resolvedArguments: resolved)
-        admit(id: id, method: "completion/complete", detail: argumentName, bytes: bytes, responder: responder) { [self] serial in
             let context = RequestContext(
                 requestID: id, method: "completion/complete", peer: peer, meta: meta, connection: self,
                 serial: serial, inputState: .unavailable)
             do {
-                let result = try await handler(request, context)
-                return resultFrame(id: id, peer: peer) { writer in
-                    writer.key("completion")
-                    writer.beginObject()
-                    // The specification caps a completion at 100 values.
-                    writer.field("values", Array(result.values.prefix(100)))
-                    writer.field("total", result.total)
-                    // Values were dropped to fit the cap, so there are more, whatever the handler said.
-                    writer.field("hasMore", result.values.count > 100 ? true : result.hasMore)
-                    writer.endObject()
-                }
+                if isHTTPClosing || !responder.canRespond(to: id) { return nil }
+                let result = try await handler?(request, context) ?? CompletionResult(hasMore: false)
+                return completionFrame(id: id, peer: peer, result)
             } catch {
                 return failureFrame(id: id, error, peer: peer, context: context, isTool: false)
             }
+        }
+    }
+
+    private func completionFrame(id: RequestID, peer: Peer, _ result: CompletionResult) -> [UInt8] {
+        resultFrame(id: id, peer: peer) { writer in
+            writer.key("completion")
+            writer.beginObject()
+            // The specification caps a completion at 100 values.
+            writer.field("values", Array(result.values.prefix(100)))
+            writer.field("total", result.total)
+            writer.field("hasMore", result.values.count > 100 ? true : result.hasMore)
+            writer.endObject()
         }
     }
 
@@ -947,11 +1243,18 @@ public final class Connection: Sendable {
                 else if !error.isValidURLElicitationRequired { "it does not list URL-mode elicitations with an elicitationId" }
                 else { nil }
             if let reason {
-                report(.handlerFailed, "\(peerText(context.method)) #\(peerText(id.description)) threw URLElicitationRequiredError: \(reason)")
+                report(.handlerFailed, "\(diagnosticRequest(context.method, id: id)) threw URLElicitationRequiredError: \(reason)")
                 return Frame.error(id: id, .internalError())
             }
             return Frame.error(id: id, error)
         case let error as MCPError:
+            if peer.profile.era == .modern,
+                error.code == MCPError.Code.legacyResourceNotFound || (-32099 ... -32020).contains(error.code),
+                !context.inputState.reportedMissingCapability(error)
+            {
+                report(.handlerFailed, "\(diagnosticRequest(context.method, id: id)) threw an inapplicable MCP error code \(error.code)")
+                return Frame.error(id: id, .internalError())
+            }
             return Frame.error(id: id, error)
         case is CancellationError:
             return Task.isCancelled ? nil : Frame.error(id: id, .internalError("Request was cancelled internally"))
@@ -971,7 +1274,7 @@ public final class Connection: Sendable {
             return Frame.error(id: id, .invalidRequest("this request needs \(error.capability), which the client does not support"))
         default:
             // Details of an unexpected failure go to the operator, not to the peer.
-            report(.handlerFailed, "\(peerText(context.method)) #\(peerText(id.description)) failed: \(error)")
+            report(.handlerFailed, "\(diagnosticRequest(context.method, id: id)) failed: \(error)")
             return Frame.error(id: id, .internalError())
         }
     }
@@ -985,32 +1288,56 @@ public final class Connection: Sendable {
         method: String, target: String, arguments: JSONValue, params: JSONObject, peer: Peer
     ) throws(MCPError) -> InputState {
         guard peer.profile.multiRoundTrip else { return InputState(allowed: true) }
-        var answers = JSONObject()
+        var journal = JSONObject()
         // Checked before anything is merged: only the keys the handler asks for matter, and a
         // handler asks for a handful.
         let limit = configuration.budgets.maxInputResponses
         if case .object(let responses) = params["inputResponses"], responses.count > limit {
             throw MCPError.invalidParams("inputResponses: more than \(limit) entries")
         }
-        let fingerprint = requestFingerprint(method: method, target: target, arguments: arguments)
-        if let stateValue = params["requestState"], !stateValue.isNull {
+        let principal: String?
+        if let verified = peer.access?.principal {
+            var writer = JSONWriter()
+            writer.beginArray()
+            writer.write(verified.verifierNamespace)
+            writer.write(verified.issuer)
+            writer.write(verified.resource)
+            writer.write(verified.tenant.map(JSONValue.string) ?? .null)
+            writer.write(verified.subject)
+            writer.endArray()
+            principal = String(decoding: writer.bytes, as: UTF8.self)
+        } else {
+            principal = authenticatedPrincipal
+        }
+        let version: RequestStatePayload.Version = principal == nil ? .exact : .principalBound
+        let fingerprint = requestFingerprint(method: method, target: target, arguments: arguments, version: version,
+            principal: principal)
+        if let stateValue = params["requestState"] {
             // The state came back through the client: verify before anything reads it.
             guard let sealed = stateValue.stringValue else { throw MCPError.invalidParams("requestState: expected string") }
             guard let opened = try? server.sealer.open(sealed), let payload = RequestStatePayload(opened) else {
                 throw MCPError.invalidParams("requestState: failed verification")
             }
-            guard payload.expires >= unixTime() else { throw MCPError.invalidParams("requestState: expired") }
-            guard payload.fingerprint == fingerprint else {
+            guard payload.expires > unixTime() else { throw MCPError.invalidParams("requestState: expired") }
+            guard (payload.version == .principalBound) == (version == .principalBound) else {
                 throw MCPError.invalidParams("requestState: issued for a different request")
             }
-            answers = payload.journal
+            let expected = payload.version == .legacy
+                ? requestFingerprint(method: method, target: target, arguments: arguments, version: .legacy)
+                : fingerprint
+            guard payload.fingerprint == expected else {
+                throw MCPError.invalidParams("requestState: issued for a different request")
+            }
+            journal = payload.journal
         }
+        var answers = journal
         switch params["inputResponses"] {
-        case .none, .some(.null): break
-        case .some(.object(let responses)): answers = answers.merging(responses)
+        case .none: break
+        case .some(.object(let responses)):
+            for (key, answer) in responses where answers[key] == nil { answers[key] = answer }
         case .some(let other): throw MCPError.invalidParams("inputResponses: expected object, got \(other.typeName)")
         }
-        return InputState(allowed: true, answers: answers, fingerprint: fingerprint)
+        return InputState(allowed: true, answers: answers, journal: journal, fingerprint: fingerprint, version: version)
     }
 
     /// If the run asked for input it did not have, the response is an `InputRequiredResult`,
@@ -1031,7 +1358,7 @@ public final class Connection: Sendable {
         let (expires, overflow) = unixTime().addingReportingOverflow(configuration.requestStateLifetimeSeconds)
         let payload = RequestStatePayload(
             expires: overflow ? .max : expires,
-            fingerprint: context.inputState.fingerprint, journal: outstanding.journal)
+            fingerprint: context.inputState.fingerprint, journal: outstanding.journal, version: context.inputState.version)
         let plaintext = payload.encoded()
         guard plaintext.count <= configuration.maxRequestStateBytes else {
             // Earlier answers travel in the state; past the limit they are not carried further.
@@ -1043,7 +1370,7 @@ public final class Connection: Sendable {
             return resultFrame(id: id, peer: peer) { result.encodeMembers(to: &$0, profile: peer.profile) }
         }
         guard let sealed = try? server.sealer.seal(plaintext) else {
-            report(.handlerFailed, "could not seal requestState for \(peerText(context.method)) #\(peerText(id.description))")
+            report(.handlerFailed, "could not seal requestState for \(diagnosticRequest(context.method, id: id))")
             return Frame.error(id: id, .internalError())
         }
         return resultFrame(id: id, peer: peer, resultType: "input_required", capacity: 512) { writer in
@@ -1069,9 +1396,20 @@ public final class Connection: Sendable {
     /// A request the client leaves unanswered for `clientRequestTimeoutSeconds` is withdrawn,
     /// as the specification recommends, and the call throws `MCPError.requestTimedOut`.
     func requestClient(
-        _ request: InputRequest, profile: RevisionProfile, caller: (id: RequestID, serial: UInt64)
+        _ request: InputRequest, profile: RevisionProfile, legacySession: LegacySessionIdentity?,
+        caller: (id: RequestID, serial: UInt64)
     ) async throws -> JSONValue {
-        let number = state.withLock { state in
+        if legacyHTTP && !enablesLegacyPostSSE(profile) {
+            let batch = state.withLock { state in
+                guard case .batch = state.inflight[caller.id]?.responder else { return false }
+                return state.inflight[caller.id]?.serial == caller.serial
+            }
+            guard batch else { throw MCPError.methodNotFound(request.method) }
+        }
+        let number: Int = try state.withLock { state in
+            guard state.nextClientRequest < Int.max else {
+                throw MCPError.overloaded("the server-issued request IDs are exhausted")
+            }
             defer { state.nextClientRequest += 1 }
             return state.nextClientRequest
         }
@@ -1096,8 +1434,22 @@ public final class Connection: Sendable {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
-                    state.clientRequests[number] = ClientRequest(continuation: continuation, callerSerial: caller.serial)
-                    sink.enqueue(frame)
+                    guard state.legacy?.identity === legacySession, state.legacy?.initialized == true else {
+                        continuation.resume(throwing: MCPError.invalidRequest("the legacy client session is not ready"))
+                        return
+                    }
+                    let owner = state.inflight[caller.id]?.responder.legacyOwner
+                    if let entry = state.inflight[caller.id], !entry.responder.canRespond(to: caller.id) {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    state.clientRequests[number] = ClientRequest(
+                        continuation: continuation, callerID: caller.id, callerSerial: caller.serial, owner: owner)
+                    guard enqueueClientRequestFrame(frame, owner: owner) else {
+                        state.clientRequests[number] = nil
+                        continuation.resume(throwing: MCPError.requestDeliveryFailed(method: request.method))
+                        return
+                    }
                     guard let limit else { return }
                     timeout.withLock { timer in
                         timer = Task { [self] in
@@ -1106,7 +1458,7 @@ public final class Connection: Sendable {
                                 guard let pending = state.clientRequests.removeValue(forKey: number) else { return nil }
                                 // Queued before the handler learns of it, so the withdrawal
                                 // precedes whatever the handler answers.
-                                sink.enqueue(Self.cancellationNotice(forClientRequest: number))
+                                enqueueClientRequestFrame(Self.cancellationNotice(forClientRequest: number), owner: pending.owner)
                                 return pending
                             }
                             pending?.continuation.resume(throwing: MCPError.requestTimedOut(method: request.method, seconds: seconds))
@@ -1117,7 +1469,7 @@ public final class Connection: Sendable {
         } onCancel: {
             let request: ClientRequest? = state.withLock { state in
                 guard let request = state.clientRequests.removeValue(forKey: number) else { return nil }
-                sink.enqueue(Self.cancellationNotice(forClientRequest: number))
+                enqueueClientRequestFrame(Self.cancellationNotice(forClientRequest: number), owner: request.owner)
                 return request
             }
             request?.continuation.resume(throwing: CancellationError())
@@ -1130,6 +1482,10 @@ public final class Connection: Sendable {
     /// naming one of this session's elicitations is the caller's part.
     @discardableResult
     public func notifyElicitationComplete(_ elicitationID: String) -> Bool {
+        notifyElicitationComplete(elicitationID, caller: nil)
+    }
+
+    func notifyElicitationComplete(_ elicitationID: String, caller: (id: RequestID, serial: UInt64)?) -> Bool {
         let frame = Frame.notification(method: "notifications/elicitation/complete") { writer in
             writer.beginObject()
             writer.field("elicitationId", elicitationID)
@@ -1139,8 +1495,27 @@ public final class Connection: Sendable {
             guard !state.closing, let legacy = state.legacy, legacy.profile.elicitationCompletion,
                 legacy.capabilities.supportsURLElicitation
             else { return false }
+            if legacyHTTP {
+                if let caller, let request = state.inflight[caller.id], request.serial == caller.serial,
+                    let owner = request.responder.legacyOwner,
+                    request.responder.canRespond(to: caller.id),
+                    owner.enqueueLegacyEvent(frame, replacesProgress: false) {
+                    return true
+                }
+                let origin = caller.flatMap { caller -> OperationSnapshot? in
+                    guard let request = state.inflight[caller.id], request.serial == caller.serial else { return nil }
+                    return request.responder.legacyOwner?.operationOrigin(for: caller.id)
+                }
+                return legacyBackgroundEvents?(frame, origin.map(LegacyBackgroundOrigin.operation)) ?? false
+            }
             return sink.enqueue(frame)
         }
+    }
+
+    @discardableResult
+    private func enqueueClientRequestFrame(_ frame: [UInt8], owner: (any LegacyHTTPResponder)?) -> Bool {
+        if let owner { return owner.enqueueLegacyEvent(frame, replacesProgress: false) }
+        return sink.enqueue(frame)
     }
 
     private static func cancellationNotice(forClientRequest number: Int) -> [UInt8] {
@@ -1162,7 +1537,7 @@ public final class Connection: Sendable {
         for (number, request) in state.clientRequests where request.callerSerial == callerSerial {
             state.clientRequests[number] = nil
             withdrawn.append(request.continuation)
-            sink.enqueue(Self.cancellationNotice(forClientRequest: number))
+            enqueueClientRequestFrame(Self.cancellationNotice(forClientRequest: number), owner: request.owner)
         }
         return withdrawn
     }
@@ -1208,10 +1583,16 @@ public final class Connection: Sendable {
         id: RequestID, method: String, detail: String = "", bytes: Int, responder: Responder,
         _ work: @escaping @Sendable (_ serial: UInt64) async -> [UInt8]?
     ) {
-        let name = detail.isEmpty ? "\(method)#\(id)" : "\(method)#\(id) \(detail)"
+        configuration.beforeAdmission?(id)
+        var name = method
+        if !legacyHTTP {
+            name += "#\(id)"
+            if !detail.isEmpty { name += " \(detail)" }
+        }
         var serial: UInt64 = 0
         let admission: Admission = state.withLock { state in
             if state.closing { return .closing }
+            if !responder.canRespond(to: id) { return .closing }
             if state.inflight[id] != nil { return .duplicate }
             serial = state.nextSerial
             state.nextSerial += 1
@@ -1221,32 +1602,44 @@ public final class Connection: Sendable {
         }
         switch admission {
         case .closing:
+            respondWithNothing(responder)
             return
         case .duplicate:
-            respond(Frame.error(id: id, .invalidRequest("request id \(id) is already in use by a request in progress")), id: id, responder)
+            respond(
+                Frame.error(id: id, .invalidRequest("request id \(id) is already in use by a request in progress")),
+                id: id, responder, preAdmissionRejection: true)
             return
         case .accepted:
             break
         }
         let admitted = serial
+        let taskName = name
         let entry = Server.GateEntry(
             owner: ObjectIdentifier(self), serial: admitted, bytes: bytes,
-            start: { [self] in start(id: id, serial: admitted, name: name, work) },
+            start: { [self] in start(id: id, serial: admitted, name: taskName, work) },
             peerIsBehind: { [sink] in sink.isOverBudget })
         switch server.acquireSlot(entry) {
-        case .started, .queued, .gone:
+        case .started, .gone:
             break
+        case .queued:
+            // Closing or cancellation may have withdrawn the request before the gate queued it.
+            if state.withLock({ $0.inflight[id]?.serial != admitted }) {
+                server.withdraw(owner: ObjectIdentifier(self), serials: [admitted])
+            }
         case .overloaded:
-            let idle = state.withLock { state in
+            let idle: [CheckedContinuation<Void, Never>]? = state.withLock { state in
                 // Only if it is still registered: a `close` that ran meanwhile has already
                 // dropped it and counted it out.
-                guard state.inflight[id]?.serial == admitted else { return [CheckedContinuation<Void, Never>]() }
+                guard state.inflight[id]?.serial == admitted else { return nil }
                 state.inflight[id] = nil
                 state.pending -= 1
                 return takeIdleWaitersLocked(&state)
             }
+            guard let idle else { return }
             for waiter in idle { waiter.resume() }
-            respond(Frame.error(id: id, .overloaded("too many requests in progress; retry later")), id: id, responder)
+            respond(
+                Frame.error(id: id, .overloaded("too many requests in progress; retry later")),
+                id: id, responder, preAdmissionRejection: true)
         }
     }
 
@@ -1257,15 +1650,25 @@ public final class Connection: Sendable {
     ) -> Server.StartOutcome {
         let limit = configuration.handlerLimit
         return state.withLock { state in
-            guard state.inflight[id]?.serial == serial else { return .gone }
+            guard let entry = state.inflight[id], entry.serial == serial,
+                httpSink == nil || !state.closing else { return .gone }
+            let responder = entry.responder
+            guard responder.canRespond(to: id) else { return .gone }
+            guard httpSink?.permitsAuthorizedDispatch != false else { return .gone }
             guard state.active < limit else { return .busy }
             state.active += 1
             state.inflight[id]?.task = Task(name: name) {
-                let frame = await work(serial)
+                let legacyEnded = !responder.canRespond(to: id)
+                let frame = isHTTPClosing || legacyEnded ? nil : await work(serial)
                 await self.finish(id: id, serial: serial, frame: frame)
             }
             return .started
         }
+    }
+
+    private var isHTTPClosing: Bool {
+        guard let httpSink else { return false }
+        return state.withLock { $0.closing } || !httpSink.permitsAuthorizedDispatch
     }
 
     private func finish(id: RequestID, serial: UInt64, frame: [UInt8]?) async {
@@ -1288,12 +1691,12 @@ public final class Connection: Sendable {
         let idle: [CheckedContinuation<Void, Never>] = state.withLock { state in
             if let entry = state.inflight[id], entry.serial == serial {
                 state.inflight[id] = nil
-                if let frame {
-                    deliverLocked(frame, entry.responder, key: id)
+                if let frame, entry.responder.canRespond(to: id) {
+                    deliverLocked(frame, entry.responder, key: id, &state)
                 } else {
                     // Ended by cancellation (by `close`, say): no response, but the batch it
                     // belongs to still has to be completed.
-                    settleBatchSlotLocked(entry.responder)
+                    settleBatchSlotLocked(entry.responder, &state)
                 }
             }
             withdrawn = withdrawClientRequestsLocked(&state, callerSerial: serial)
@@ -1317,14 +1720,18 @@ public final class Connection: Sendable {
         return waiters
     }
 
-    private func cancel(_ id: RequestID) {
+    private func cancel(_ id: RequestID, legacyOwner: (any LegacyHTTPResponder)? = nil) {
         var withdrawn: Set<UInt64> = []
         var idle: [CheckedContinuation<Void, Never>] = []
         var abandoned: [CheckedContinuation<JSONValue, any Error>] = []
         let task: Task<Void, Never>? = state.withLock { state in
             // An unknown id is a late cancellation and is ignored. No tombstone is kept: an id
             // may be reused once its response is sent, and a tombstone would kill the new request.
-            guard let entry = state.inflight.removeValue(forKey: id) else { return nil }
+            guard let entry = state.inflight[id] else { return nil }
+            if let legacyOwner {
+                guard entry.responder.legacyOwner === legacyOwner else { return nil }
+            }
+            state.inflight[id] = nil
             abandoned = withdrawClientRequestsLocked(&state, callerSerial: entry.serial)
             if entry.isSubscription {
                 if let subscription = state.subscriptions.removeValue(forKey: id) {
@@ -1339,11 +1746,7 @@ public final class Connection: Sendable {
             }
             // After cancellation nothing may be sent for the request, including what is already queued.
             sink.discard(key: id)
-            if case .batch(let collector, let slot) = entry.responder, let members = collector.fill(slot, nil),
-                let reply = BatchCollector.join(members, maxBytes: configuration.budgets.maxResponseBytes)
-            {
-                sink.enqueue(reply)
-            }
+            settleBatchSlotLocked(entry.responder, &state)
             return entry.task
         }
         server.withdraw(owner: ObjectIdentifier(self), serials: withdrawn)
@@ -1374,7 +1777,12 @@ public final class Connection: Sendable {
     /// only replaces a value that is already queued.
     func emit(_ frame: [UInt8], for id: RequestID, serial: UInt64, progress: Double?) {
         let firstDrop: Bool = state.withLock { state in
-            guard var entry = state.inflight[id], entry.serial == serial else { return false }
+            guard var entry = state.inflight[id], entry.serial == serial,
+                httpSink == nil || !state.closing,
+                entry.responder.canRespond(to: id) else { return false }
+            if legacyHTTP && !legacyPostSSE {
+                guard case .batch = entry.responder else { return false }
+            }
             if progress == nil, sink.isOverBudget {
                 defer { state.reportedDroppedLogs = true }
                 return !state.reportedDroppedLogs
@@ -1384,7 +1792,15 @@ public final class Connection: Sendable {
                 entry.lastProgress = progress
                 state.inflight[id] = entry
             }
-            sink.enqueue(frame, key: id, urgent: false, replacesProgress: progress != nil)
+            if let owner = entry.responder.legacyOwner {
+                if case .batch = entry.responder {
+                    _ = owner.enqueueLegacyBatchEvent(frame, id: id, replacesProgress: progress != nil)
+                } else {
+                    _ = owner.enqueueLegacyEvent(frame, replacesProgress: progress != nil)
+                }
+            } else {
+                sink.enqueue(frame, key: id, urgent: false, replacesProgress: progress != nil)
+            }
             return false
         }
         // Outside the lock: the closure is the operator's, and may block or call back in.
@@ -1401,6 +1817,7 @@ public final class Connection: Sendable {
     }
 
     func logThreshold(for context: RequestContext) -> LoggingLevel? {
+        if legacyHTTP && !enablesLegacyPostSSE(context.profile) { return nil }
         if context.profile.era == .modern { return context.logLevel }
         // Legacy: the session's level; until the client sets one, informational and above.
         return state.withLock { $0.legacy?.logLevel } ?? .info
@@ -1412,14 +1829,29 @@ public final class Connection: Sendable {
         guard case .object(let filter) = params["notifications"] else {
             throw MCPError.invalidParams("notifications: missing required field")
         }
+        func flag(_ key: String) throws(MCPError) -> Bool {
+            guard let value = filter[key] else { return false }
+            guard let boolean = value.boolValue else {
+                throw MCPError.invalidParams("notifications.\(key): expected boolean")
+            }
+            return boolean
+        }
         var subscription = Subscription()
-        subscription.tools = filter["toolsListChanged"]?.boolValue ?? false
-        subscription.prompts = filter["promptsListChanged"]?.boolValue ?? false
-        subscription.resources = filter["resourcesListChanged"]?.boolValue ?? false
+        subscription.tools = try flag("toolsListChanged")
+        subscription.prompts = try flag("promptsListChanged")
+        subscription.resources = try flag("resourcesListChanged")
         var uris: [String] = []
         let budgets = configuration.budgets
-        if case .array(let list) = filter["resourceSubscriptions"] {
-            uris = list.compactMap(\.stringValue)
+        if let value = filter["resourceSubscriptions"] {
+            guard case .array(let list) = value else {
+                throw MCPError.invalidParams("notifications.resourceSubscriptions: expected array of strings")
+            }
+            for member in list {
+                guard let uri = member.stringValue else {
+                    throw MCPError.invalidParams("notifications.resourceSubscriptions: expected array of strings")
+                }
+                uris.append(uri)
+            }
             // The list is echoed in the acknowledgment, so it is bounded as given, repeats included.
             guard uris.count <= budgets.maxSubscribedResources,
                 uris.reduce(0, { $0 + $1.utf8.count }) <= budgets.maxSubscribedResourceBytes
@@ -1427,8 +1859,8 @@ public final class Connection: Sendable {
             subscription.uris = Set(uris.map(ExactString.init))
         }
         let accepted = subscription
-        // The acknowledgment must be the first message on the subscription, so it is queued in
-        // the same critical section that makes the subscription visible to notifications.
+        // Installation and queuing the acknowledgment share the lock used to publish.
+        // HTTP must install first: its writer can expose the acknowledgment immediately.
         let refusal: MCPError? = state.withLock { state in
             // A stream opened while the connection closes is simply not served.
             if state.closing { return nil }
@@ -1441,11 +1873,7 @@ public final class Connection: Sendable {
             guard resourcesFitLocked(accepted.uris, state, budgets) else {
                 return MCPError.overloaded("too many resource subscriptions on this connection")
             }
-            retainResourcesLocked(accepted.uris, &state)
-            let serial = state.nextSerial
-            state.nextSerial += 1
-            state.inflight[id] = Inflight(serial: serial, task: nil, responder: responder, isSubscription: true)
-            state.subscriptions[id] = accepted
+            guard !sink.isOverBudget else { return Self.outputBackpressureError }
             let acknowledgment = Frame.notification(method: "notifications/subscriptions/acknowledged") { writer in
                 writer.beginObject()
                 writer.key("_meta")
@@ -1461,10 +1889,64 @@ public final class Connection: Sendable {
                 writer.endObject()
                 writer.endObject()
             }
-            sink.enqueue(acknowledgment, key: id)
+            guard acknowledgment.count <= budgets.maxResponseBytes else {
+                return MCPError.responseTooLarge(bytes: acknowledgment.count, limit: budgets.maxResponseBytes)
+            }
+            if httpSink == nil, !sink.enqueue(acknowledgment, key: id) {
+                return Self.outputBackpressureError
+            }
+            retainResourcesLocked(accepted.uris, &state)
+            let serial = state.nextSerial
+            state.nextSerial += 1
+            state.inflight[id] = Inflight(serial: serial, task: nil, responder: responder, isSubscription: true)
+            state.subscriptions[id] = accepted
+            if let httpSink, !httpSink.enqueueAcknowledgment(acknowledgment, id: id) {
+                state.inflight[id] = nil
+                state.subscriptions[id] = nil
+                releaseResourcesLocked(accepted.uris, &state)
+                return Self.outputBackpressureError
+            }
             return nil
         }
         if let refusal { throw refusal }
+    }
+
+    /// Stop publishing to this HTTP subscription before offering its terminal messages.
+    /// The sink will close the socket if its bounded queue cannot carry them.
+    package func finishHTTPSubscription(id: RequestID, reason: String) {
+        guard let httpSink else { return }
+        state.withLock { state in
+            guard !state.closing, let subscription = state.subscriptions.removeValue(forKey: id) else { return }
+            state.closing = true
+            state.inflight[id] = nil
+            releaseResourcesLocked(subscription.uris, &state)
+            let cancellation = Frame.notification(method: "notifications/cancelled") { writer in
+                writer.beginObject()
+                writer.field("requestId", id)
+                writer.field("reason", reason)
+                writer.key("_meta")
+                writer.beginObject()
+                writer.field(MetaKey.subscriptionID, id)
+                writer.endObject()
+                writer.endObject()
+            }
+            if httpSink.enqueue(cancellation, key: id) {
+                httpSink.enqueueResponse(subscriptionCompletionFrame(id: id), id: id, preAdmissionRejection: false)
+            }
+        }
+    }
+
+    private func subscriptionCompletionFrame(id: RequestID) -> [UInt8] {
+        Frame.result(id: id) { writer in
+            writer.beginObject()
+            writer.field("resultType", "complete")
+            writer.key("_meta")
+            writer.beginObject()
+            writer.field(MetaKey.subscriptionID, id)
+            writer.writeRawMembers(server.serverInfoMember)
+            writer.endObject()
+            writer.endObject()
+        }
     }
 
     /// Whether `uris` fit the subscription budget on top of what the connection holds. A URI
@@ -1504,59 +1986,144 @@ public final class Connection: Sendable {
     private func dropUnwantedEventsLocked(_ state: inout State) {
         guard !state.deferredEvents.isEmpty else { return }
         let snapshot = state
-        state.deferredEvents.removeAll { !wantsLocked($0, snapshot) }
-        state.deferredKeys = Set(state.deferredEvents.map(Self.key(of:)))
+        state.deferredEvents.removeAll { pending in pending.map { !wantsLocked($0.event, snapshot) } ?? true }
+        state.deferredHead = 0
+        reindexDeferredEventsLocked(&state)
     }
 
-    /// Fans a server event out to this connection's subscribers, in the form each revision uses.
-    ///
-    /// Notifications must not pile up behind a peer that does not read. While this connection's
-    /// output is over budget, an event somebody here wants is remembered once instead of being
-    /// queued, and is delivered when there is room again: nothing is lost, and memory holds at
-    /// most one of each.
-    func deliver(_ event: ServerEvent) {
-        let startFlush: Bool = state.withLock { state in
-            guard !state.closing, wantsLocked(event, state) else { return false }
-            // Behind events that are already waiting, so that their order is kept.
-            guard sink.isOverBudget || !state.deferredEvents.isEmpty else {
-                emitLocked(event, &state)
-                return false
-            }
-            if state.deferredKeys.insert(Self.key(of: event)).inserted { state.deferredEvents.append(event) }
-            guard !state.flushingDeferredEvents else { return false }
-            state.flushingDeferredEvents = true
-            return true
-        }
-        guard startFlush else { return }
-        Task { [self] in
-            while true {
-                await sink.waitForCapacity()
-                var delivered = 0
-                let finished: Bool = state.withLock { state in
-                    if state.closing {
-                        state.deferredEvents = []
-                        state.deferredKeys = []
-                        state.flushingDeferredEvents = false
-                        return true
-                    }
-                    // As many as there is room for, oldest first; the rest wait for the next round.
-                    while delivered < state.deferredEvents.count, !sink.isOverBudget {
-                        let event = state.deferredEvents[delivered]
-                        state.deferredKeys.remove(Self.key(of: event))
-                        if wantsLocked(event, state) { emitLocked(event, &state) }
-                        delivered += 1
-                    }
-                    state.deferredEvents.removeFirst(delivered)
-                    guard state.deferredEvents.isEmpty else { return false }
-                    state.flushingDeferredEvents = false
-                    return true
+    private func reindexDeferredEventsLocked(_ state: inout State) {
+        state.deferredIndices = Dictionary(uniqueKeysWithValues: state.deferredEvents.enumerated().compactMap { index, pending in
+            pending.map { (Self.key(of: $0.event), index) }
+        })
+    }
+
+    private struct DeferredEvent {
+        let event: ServerEvent
+        let cutoff: UInt64
+        let legacy: LegacySessionIdentity?
+    }
+
+    private enum EventRecipient {
+        case modern(RequestID, UInt64)
+        case legacy(LegacySessionIdentity)
+    }
+
+    private struct EventDelivery {
+        let event: ServerEvent
+        let recipients: [EventRecipient]
+        var next = 0
+    }
+
+    /// Delivers in order. Backpressure pauses before the next recipient, and repeated pending
+    /// events for a URI or list are coalesced. A sink that declines an event while reporting
+    /// capacity drops that recipient's event, with a diagnostic.
+    func deliver(_ event: ServerEvent, visibleOverHTTP: Bool = true) {
+        if let legacyBackgroundEvents {
+            // HTTP takes an immediate best-effort route under the same lock as unsubscribe.
+            state.withLock { state in
+                guard !state.closing, let legacy = state.legacy,
+                    enablesLegacyBackgroundSSE(legacy.profile), legacyWants(event, state)
+                else { return }
+                let origin: LegacyBackgroundOrigin?
+                switch event {
+                case .resourceUpdated(let uri):
+                    origin = legacy.subscriptionOrigins[ExactString(uri)].map(LegacyBackgroundOrigin.operation)
+                case .listChanged:
+                    // Negotiation and the open-stream action establish this stream's list-change feed.
+                    origin = .stream
                 }
-                if finished { return }
-                // A sink that reports room and then takes nothing must not turn this into a
-                // busy loop.
-                if delivered == 0 { try? await Task.sleep(for: .milliseconds(50)) }
+                _ = legacyBackgroundEvents(eventFrame(event, subscriptionID: nil), origin)
             }
+            return
         }
+        guard visibleOverHTTP || httpSink == nil else { return }
+        let refused: Bool = state.withLock { state in
+            guard !state.closing, wantsLocked(event, state) else { return false }
+            let key = Self.key(of: event)
+            let pending = DeferredEvent(event: event, cutoff: state.nextSerial,
+                legacy: legacyWants(event, state) ? state.legacy?.identity : nil)
+            if let existing = state.deferredIndices[key] {
+                state.deferredEvents[existing] = pending
+            } else {
+                state.deferredIndices[key] = state.deferredEvents.count
+                state.deferredEvents.append(pending)
+            }
+            let (_, refused) = drainEventsLocked(&state)
+            if state.flushTask == nil, state.activeDelivery != nil || state.deferredHead < state.deferredEvents.count {
+                state.flushTask = Task { [self] in await flushEvents() }
+            }
+            return refused
+        }
+        if refused { report(.refusedSubscriptionEvent, "the transport declined a subscription notification") }
+    }
+
+    private func flushEvents() async {
+        while !Task.isCancelled {
+            await sink.waitForCapacity()
+            let (finished, progressed, refused) = state.withLock { state in
+                guard !state.closing else { return (true, false, false) }
+                let (progressed, refused) = drainEventsLocked(&state)
+                let finished = state.activeDelivery == nil && state.deferredHead == state.deferredEvents.count
+                if finished { state.flushTask = nil }
+                return (finished, progressed, refused)
+            }
+            if refused { report(.refusedSubscriptionEvent, "the transport declined a subscription notification") }
+            if finished { return }
+            // Capacity can disappear before the next frame is offered, or a custom sink may
+            // return from its wait while still full. Back off only when this round did no work.
+            if !progressed { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+    }
+
+    private func drainEventsLocked(_ state: inout State) -> (progressed: Bool, refused: Bool) {
+        var progressed = false
+        var refused = false
+        while !sink.isOverBudget {
+            if state.activeDelivery == nil {
+                guard state.deferredHead < state.deferredEvents.count,
+                    let pending = state.deferredEvents[state.deferredHead] else { break }
+                state.deferredEvents[state.deferredHead] = nil
+                state.deferredHead += 1
+                progressed = true
+                state.deferredIndices.removeValue(forKey: Self.key(of: pending.event))
+                if state.deferredHead >= 64, state.deferredHead >= state.deferredEvents.count - state.deferredHead {
+                    state.deferredEvents.removeFirst(state.deferredHead)
+                    state.deferredHead = 0
+                    reindexDeferredEventsLocked(&state)
+                }
+                let modern = state.subscriptions.compactMap { id, subscription -> (RequestID, UInt64)? in
+                    guard wants(subscription, pending.event), let serial = state.inflight[id]?.serial, serial < pending.cutoff else { return nil }
+                    return (id, serial)
+                }.sorted { $0.1 < $1.1 }
+                var recipients = modern.map { EventRecipient.modern($0.0, $0.1) }
+                if let legacy = pending.legacy { recipients.append(.legacy(legacy)) }
+                state.activeDelivery = EventDelivery(event: pending.event, recipients: recipients)
+            }
+            guard var delivery = state.activeDelivery else { break }
+            guard delivery.next < delivery.recipients.count else {
+                state.activeDelivery = nil
+                continue
+            }
+            let recipient = delivery.recipients[delivery.next]
+            let frameKey: RequestID?
+            let stillSubscribed: Bool
+            switch recipient {
+            case .modern(let id, let serial):
+                frameKey = id
+                stillSubscribed = state.inflight[id]?.serial == serial && state.subscriptions[id] != nil
+            case .legacy(let identity):
+                frameKey = nil
+                stillSubscribed = state.legacy?.identity === identity && legacyWants(delivery.event, state)
+            }
+            if stillSubscribed, !sink.enqueue(eventFrame(delivery.event, subscriptionID: frameKey), key: frameKey) {
+                if sink.isOverBudget { break }
+                refused = true
+            }
+            delivery.next += 1
+            state.activeDelivery = delivery
+            progressed = true
+        }
+        return (progressed, refused)
     }
 
     /// What makes two events the same event: the kind, and for a resource its URI, byte for byte.
@@ -1585,15 +2152,17 @@ public final class Connection: Sendable {
     private func legacyWants(_ event: ServerEvent, _ state: State) -> Bool {
         // Legacy sessions get unsolicited notifications once the handshake is complete.
         guard let legacy = state.legacy, legacy.initialized else { return false }
-        if case .resourceUpdated(let uri) = event { return legacy.resourceSubscriptions.contains(ExactString(uri)) }
-        return true
+        return switch event {
+        case .listChanged(let kind): legacy.negotiated.contains(kind.capability)
+        case .resourceUpdated(let uri): legacy.resourceSubscriptions.contains(ExactString(uri))
+        }
     }
 
     private func wantsLocked(_ event: ServerEvent, _ state: State) -> Bool {
         legacyWants(event, state) || state.subscriptions.values.contains { wants($0, event) }
     }
 
-    private func emitLocked(_ event: ServerEvent, _ state: inout State) {
+    private func eventFrame(_ event: ServerEvent, subscriptionID: RequestID?) -> [UInt8] {
         let method: String
         var uri: String?
         switch event {
@@ -1604,30 +2173,18 @@ public final class Connection: Sendable {
             method = "notifications/resources/updated"
             uri = updated
         }
-        for (id, subscription) in state.subscriptions where wants(subscription, event) {
-            let frame = Frame.notification(method: method) { writer in
-                writer.beginObject()
+        guard subscriptionID != nil || uri != nil else { return Frame.notification(method: method) }
+        return Frame.notification(method: method) { writer in
+            writer.beginObject()
+            if let subscriptionID {
                 writer.key("_meta")
                 writer.beginObject()
-                writer.field(MetaKey.subscriptionID, id)
-                writer.endObject()
-                writer.field("uri", uri)
+                writer.field(MetaKey.subscriptionID, subscriptionID)
                 writer.endObject()
             }
-            sink.enqueue(frame, key: id)
+            writer.field("uri", uri)
+            writer.endObject()
         }
-        guard legacyWants(event, state) else { return }
-        let frame: [UInt8]
-        if let uri {
-            frame = Frame.notification(method: method) { writer in
-                writer.beginObject()
-                writer.field("uri", uri)
-                writer.endObject()
-            }
-        } else {
-            frame = Frame.notification(method: method)
-        }
-        sink.enqueue(frame)
     }
 
     // MARK: Diagnostics
@@ -1635,7 +2192,7 @@ public final class Connection: Sendable {
     /// What a diagnostic is about. A connection reports each kind at most `reportLimit` times;
     /// beyond that the reports are counted, and the count is reported when it closes.
     enum DiagnosticKind: Hashable, CustomStringConvertible {
-        case malformedNotification, malformedReply, handlerFailed, invalidResult
+        case malformedNotification, malformedReply, handlerFailed, invalidResult, refusedSubscriptionEvent
 
         var description: String {
             switch self {
@@ -1643,8 +2200,14 @@ public final class Connection: Sendable {
             case .malformedReply: "malformed replies"
             case .handlerFailed: "failed requests"
             case .invalidResult: "invalid tool results"
+            case .refusedSubscriptionEvent: "refused subscription notifications"
             }
         }
+    }
+
+    private func diagnosticRequest(_ method: String, id: RequestID) -> String {
+        let method = peerText(method)
+        return legacyHTTP ? method : "\(method) #\(peerText(id.description))"
     }
 
     static let reportLimit = 100
@@ -1677,10 +2240,12 @@ public final class Connection: Sendable {
         return frame.count <= min(reserve, max(reserve / 16, 4096))
     }
 
+    private static let outputBackpressureError = MCPError.overloaded("the client is not reading responses; retry later")
+
     /// The answer the reader sends instead of a frame that is not small while the peer is
     /// behind. Small by construction: a constant text and an id within `maxRequestIDBytes`.
     private func overloadAnswer(id: RequestID?) -> [UInt8] {
-        Frame.error(id: id, .overloaded("the client is not reading responses; retry later"))
+        Frame.error(id: id, Self.outputBackpressureError)
     }
 
     /// Sends a frame from the reader, which must not wait. Every frame given here is sent as
@@ -1694,19 +2259,28 @@ public final class Connection: Sendable {
     /// - A frame that is not small goes out as ordinary output while that is within its
     ///   budget; otherwise `substitute`, which is small, is sent instead, as above.
     private func sendFromReader(_ frame: [UInt8], substitute: @autoclosure () -> [UInt8]) {
-        if isSmall(frame) {
-            sendSmall(frame)
-        } else if !sink.isOverBudget, sink.enqueue(frame, key: nil) {
-            return
-        } else {
-            sendSmall(substitute())
-        }
+        sendFromReader(Reply(frame: frame), substitute: Reply(frame: substitute()))
     }
 
-    private func sendSmall(_ frame: [UInt8]) {
-        if sink.enqueue(frame, key: nil, urgent: true) { return }
-        if !sink.isOverBudget, sink.enqueue(frame, key: nil) { return }
+    private func sendFromReader(_ reply: Reply, substitute: @autoclosure () -> Reply) {
+        let small = isSmall(reply.frame)
+        if enqueueReaderReply(reply, urgent: small) { return }
+        if !small, enqueueReaderReply(substitute(), urgent: true) { return }
         state.withLock { $0.overflowed = true }
+    }
+
+    private func enqueueReaderFrame(_ frame: [UInt8], urgent: Bool) -> Bool {
+        if urgent, sink.enqueue(frame, key: nil, urgent: true) { return true }
+        return !sink.isOverBudget && sink.enqueue(frame, key: nil)
+    }
+
+    private func enqueueReaderReply(_ reply: Reply, urgent: Bool) -> Bool {
+        guard let session = reply.session else { return enqueueReaderFrame(reply.frame, urgent: urgent) }
+        return state.withLock { state in
+            guard enqueueReaderFrame(reply.frame, urgent: urgent) else { return false }
+            installLegacySessionLocked(session, &state)
+            return true
+        }
     }
 
     /// Sends a frame with no request to answer (a parse error, say).
@@ -1716,15 +2290,42 @@ public final class Connection: Sendable {
 
     /// Answers a request from the reader, directly or as a member of a batch.
     /// `maxResponseBytes` applies as it does to handlers' results.
-    private func respond(_ frame: [UInt8], id: RequestID?, _ responder: Responder) {
+    private func respond(
+        _ frame: [UInt8], id: RequestID?, _ responder: Responder, session: LegacySession? = nil,
+        preAdmissionRejection: Bool = false, legacyHTTPLogLevel: LoggingLevel? = nil
+    ) {
         let limit = configuration.budgets.maxResponseBytes
-        var frame = frame
-        if frame.count > limit, let id { frame = Frame.error(id: id, .responseTooLarge(bytes: frame.count, limit: limit)) }
+        var reply = Reply(frame: frame, session: session)
+        if frame.count > limit, let id {
+            reply = Reply(frame: Frame.error(id: id, .responseTooLarge(bytes: frame.count, limit: limit)))
+        }
         switch responder {
-        case .direct: sendFromReader(frame, substitute: self.overloadAnswer(id: id))
+        case .direct:
+            if let httpSink, let id {
+                httpSink.enqueueResponse(reply.frame, id: id, preAdmissionRejection: preAdmissionRejection)
+            } else {
+                sendFromReader(reply, substitute: Reply(frame: self.overloadAnswer(id: id)))
+            }
+        case .legacyHTTP(let owner):
+            state.withLock { state in
+                guard !state.closing, owner.completeLegacyReply(reply.frame, profile: reply.session?.profile) else { return }
+                if let session = reply.session { installLegacySessionLocked(session, &state) }
+                if let legacyHTTPLogLevel, frame.count <= limit { state.legacy?.logLevel = legacyHTTPLogLevel }
+            }
         case .batch(let collector, let slot):
-            if let members = collector.fill(slot, BatchCollector.Member(frame: frame, id: id, fromReader: true)) {
-                sendBatchFromReader(members)
+            let member = BatchCollector.Member(reply: reply, id: id, fromReader: true)
+            if collector.legacyOwner != nil {
+                state.withLock { state in
+                    let accepted = !state.closing && (id.map { responder.canRespond(to: $0) } ?? true)
+                    if accepted, let legacyHTTPLogLevel, frame.count <= limit {
+                        state.legacy?.logLevel = legacyHTTPLogLevel
+                    }
+                    if let batch = collector.fill(slot, accepted ? member : nil) {
+                        deliverBatchLocked(batch, &state)
+                    }
+                }
+            } else if let batch = collector.fill(slot, member) {
+                sendBatchFromReader(batch)
             }
         }
     }
@@ -1734,9 +2335,11 @@ public final class Connection: Sendable {
     /// the reader built replaced by `overloadAnswer`, largest first, until it is small. Handlers' results stay: they were
     /// admitted and computed, and they are bounded by the batch size and `maxResponseBytes`;
     /// a reply that is still not small goes out as ordinary output.
-    private func sendBatchFromReader(_ members: [BatchCollector.Member]) {
+    private func sendBatchFromReader(_ batch: BatchCollector.Completed) {
+        defer { withExtendedLifetime(batch) {} }
+        let members = batch.members
         guard let reply = BatchCollector.join(members, maxBytes: configuration.budgets.maxResponseBytes) else { return }
-        if isSmall(reply) || !sink.isOverBudget {
+        if isSmall(reply.frame) || !sink.isOverBudget {
             sendFromReader(reply, substitute: reply)
             return
         }
@@ -1744,38 +2347,77 @@ public final class Connection: Sendable {
         // next to a large listing keeps its result.
         var replaced = members
         var shorter = reply
-        let order = members.indices.filter { members[$0].fromReader }.sorted { members[$0].frame.count > members[$1].frame.count }
-        for index in order where !isSmall(shorter) {
-            replaced[index] = BatchCollector.Member(frame: overloadAnswer(id: members[index].id), id: members[index].id, fromReader: true)
+        let order = members.indices.filter { members[$0].fromReader }.sorted {
+            members[$0].reply.frame.count > members[$1].reply.frame.count
+        }
+        for index in order where !isSmall(shorter.frame) {
+            replaced[index].reply = Reply(frame: overloadAnswer(id: members[index].id))
             guard let joined = BatchCollector.join(replaced, maxBytes: configuration.budgets.maxResponseBytes) else { return }
             shorter = joined
         }
-        if isSmall(shorter) { sendSmall(shorter) } else { sink.enqueue(shorter, key: nil) }
+        if isSmall(shorter.frame) {
+            sendFromReader(shorter, substitute: shorter)
+        } else {
+            state.withLock { state in enqueueBatchLocked(shorter, &state) }
+        }
     }
 
     /// A batch member that gets no response settles its slot all the same, or the reply would
     /// never be complete.
     private func respondWithNothing(_ responder: Responder) {
-        if case .batch(let collector, let slot) = responder, let members = collector.fill(slot, nil) {
-            sendBatchFromReader(members)
+        if case .batch(let collector, let slot) = responder, let batch = collector.fill(slot, nil) {
+            if collector.legacyOwner != nil {
+                state.withLock { state in deliverBatchLocked(batch, &state) }
+            } else {
+                sendBatchFromReader(batch)
+            }
         }
     }
 
     /// An id within `maxRequestIDBytes`, or `nil`: an answer never echoes a longer one.
     private func withinIDLimit(_ id: RequestID?) -> RequestID? {
-        guard let id, id.description.utf8.count <= configuration.budgets.maxRequestIDBytes else { return nil }
+        guard let id, id.fitsEncodedByteLimit(configuration.budgets.maxRequestIDBytes) else { return nil }
         return id
     }
 
-    private func deliverLocked(_ frame: [UInt8], _ responder: Responder, key: RequestID) {
+    private func deliverLocked(_ frame: [UInt8], _ responder: Responder, key: RequestID, _ state: inout State) {
         switch responder {
-        case .direct: sink.enqueue(frame, key: key)
-        case .batch(let collector, let slot):
-            if let members = collector.fill(slot, BatchCollector.Member(frame: frame, id: key, fromReader: false)),
-                let reply = BatchCollector.join(members, maxBytes: configuration.budgets.maxResponseBytes)
-            {
-                sink.enqueue(reply)
+        case .direct:
+            if let httpSink {
+                httpSink.enqueueResponse(frame, id: key, preAdmissionRejection: false)
+            } else {
+                sink.enqueue(frame, key: key)
             }
+        case .legacyHTTP(let owner):
+            _ = owner.completeLegacyReply(frame, profile: nil)
+        case .batch(let collector, let slot):
+            if let batch = collector.fill(slot, BatchCollector.Member(reply: Reply(frame: frame), id: key, fromReader: false)) {
+                deliverBatchLocked(batch, &state)
+            }
+        }
+    }
+
+    private func deliverBatchLocked(_ batch: BatchCollector.Completed, _ state: inout State) {
+        defer { withExtendedLifetime(batch) {} }
+        let limit = configuration.budgets.maxResponseBytes
+        if let owner = batch.legacyOwner {
+            if batch.members.isEmpty {
+                owner.completeLegacyBatch(nil)
+            } else if let reply = BatchCollector.join(
+                batch.members, maxBytes: min(limit, owner.maxLegacyBatchFrameBytes), strict: true
+            ) {
+                owner.completeLegacyBatch(reply.frame)
+            } else {
+                owner.failLegacyBatch()
+            }
+        } else if let reply = BatchCollector.join(batch.members, maxBytes: limit) {
+            enqueueBatchLocked(reply, &state)
+        }
+    }
+
+    private func enqueueBatchLocked(_ reply: Reply, _ state: inout State) {
+        if sink.enqueue(reply.frame), let session = reply.session {
+            installLegacySessionLocked(session, &state)
         }
     }
 
@@ -1790,8 +2432,14 @@ public final class Connection: Sendable {
     /// wait short.
     public func close(graceSeconds: Double? = nil) async {
         let grace = graceSeconds ?? configuration.shutdownGraceSeconds
-        let abandoned: [CheckedContinuation<JSONValue, any Error>] = state.withLock { state in
+        let (abandoned, flushTask) = state.withLock { state in
             state.closing = true
+            let flushTask = state.flushTask
+            state.flushTask = nil
+            state.activeDelivery = nil
+            state.deferredEvents.removeAll()
+            state.deferredHead = 0
+            state.deferredIndices.removeAll()
             for id in state.subscriptions.keys {
                 // The server is tearing the stream down: the specification requires a cancellation
                 // notice and recommends completing the request so the client sees a graceful end.
@@ -1802,25 +2450,16 @@ public final class Connection: Sendable {
                         writer.field("reason", "server is shutting down")
                         writer.endObject()
                     })
-                sink.enqueue(
-                    Frame.result(id: id) { writer in
-                        writer.beginObject()
-                        writer.field("resultType", "complete")
-                        writer.key("_meta")
-                        writer.beginObject()
-                        writer.field(MetaKey.subscriptionID, id)
-                        writer.writeRawMembers(server.serverInfoMember)
-                        writer.endObject()
-                        writer.endObject()
-                    })
+                sink.enqueue(subscriptionCompletionFrame(id: id))
                 state.inflight[id] = nil
             }
             for subscription in state.subscriptions.values { releaseResourcesLocked(subscription.uris, &state) }
             state.subscriptions = [:]
             let abandoned = state.clientRequests.values.map(\.continuation)
             state.clientRequests = [:]
-            return abandoned
+            return (abandoned, flushTask)
         }
+        flushTask?.cancel()
         for continuation in abandoned { continuation.resume(throwing: CancellationError()) }
 
         if await !waitUntilIdle(seconds: grace, isGracePeriod: true) {
@@ -1835,7 +2474,7 @@ public final class Connection: Sendable {
                         withdrawn.insert(entry.serial)
                         state.inflight[id] = nil
                         state.pending -= 1
-                        settleBatchSlotLocked(entry.responder)
+                        settleBatchSlotLocked(entry.responder, &state)
                     }
                 }
                 return running
@@ -1848,7 +2487,7 @@ public final class Connection: Sendable {
         // Whatever is still running was told to stop and did not. From here on it is not a
         // request any more: nothing it reports or returns is sent.
         let suppressed: [(DiagnosticKind, Int)] = state.withLock { state in
-            for entry in state.inflight.values { settleBatchSlotLocked(entry.responder) }
+            for entry in state.inflight.values { settleBatchSlotLocked(entry.responder, &state) }
             state.inflight = [:]
             return state.reports.compactMap { kind, count in count > Self.reportLimit ? (kind, count - Self.reportLimit) : nil }
         }
@@ -1860,11 +2499,9 @@ public final class Connection: Sendable {
 
     /// A batch member cut off by `close` gets no response, but the members that finished
     /// still get theirs: the slot is settled so that the reply can be complete.
-    private func settleBatchSlotLocked(_ responder: Responder) {
-        if case .batch(let collector, let slot) = responder, let members = collector.fill(slot, nil),
-            let reply = BatchCollector.join(members, maxBytes: configuration.budgets.maxResponseBytes)
-        {
-            sink.enqueue(reply)
+    private func settleBatchSlotLocked(_ responder: Responder, _ state: inout State) {
+        if case .batch(let collector, let slot) = responder, let batch = collector.fill(slot, nil) {
+            deliverBatchLocked(batch, &state)
         }
     }
 
@@ -1872,13 +2509,12 @@ public final class Connection: Sendable {
     /// of a `close` under way, and makes that of a later one zero. The transport calls this
     /// whenever it finds out, which may be before or after the input ended.
     package func endGracePeriod() {
-        let waiter: CheckedContinuation<Void, Never>? = state.withLock { state in
+        let waiters: [CheckedContinuation<Void, Never>] = state.withLock { state in
             state.graceEnded = true
-            guard let token = state.graceWaiter else { return nil }
-            state.graceWaiter = nil
-            return state.idleWaiters.removeValue(forKey: token)
+            defer { state.graceWaiters.removeAll() }
+            return state.graceWaiters.compactMap { state.idleWaiters.removeValue(forKey: $0) }
         }
-        waiter?.resume()
+        for waiter in waiters { waiter.resume() }
     }
 
     /// Waits until no handler is running. Returns `false` on timeout, or when the grace period
@@ -1888,7 +2524,7 @@ public final class Connection: Sendable {
         let token: Int? = state.withLock { state in
             if state.pending == 0 || limit == .zero || (isGracePeriod && state.graceEnded) { return nil }
             state.nextIdleWaiter += 1
-            if isGracePeriod { state.graceWaiter = state.nextIdleWaiter }
+            if isGracePeriod { state.graceWaiters.insert(state.nextIdleWaiter) }
             return state.nextIdleWaiter
         }
         guard let token else { return state.withLock { $0.pending == 0 } }
@@ -1917,73 +2553,157 @@ public final class Connection: Sendable {
         timeout?.cancel()
         return state.withLock { state in
             state.expiredIdleWaiters.remove(token)
-            if state.graceWaiter == token { state.graceWaiter = nil }
+            state.graceWaiters.remove(token)
             return state.pending == 0
         }
     }
-}
 
-/// Gathers the responses of a JSON-RPC batch; the last one completes it.
-final class BatchCollector: Sendable {
-    struct Member: Sendable {
-        var frame: [UInt8]
-        /// The id the response carries.
-        var id: RequestID?
-        /// Built on the reader (a listing, an error), not by a handler.
-        var fromReader: Bool
-    }
+    // MARK: Batch collection
 
-    private struct Slots {
-        var members: [Member?]
-        var remaining: Int
-    }
-
-    private let slots: Mutex<Slots>
-
-    init(slots count: Int) {
-        slots = Mutex(Slots(members: Array(repeating: nil, count: count), remaining: count))
-    }
-
-    /// Records one response (`nil` for one that is not sent). Returns every response once the
-    /// last slot is settled, or `nil` if there is nothing to send yet or at all.
-    func fill(_ slot: Int, _ member: Member?) -> [Member]? {
-        slots.withLock { slots in
-            slots.members[slot] = member
-            slots.remaining -= 1
-            guard slots.remaining == 0 else { return nil }
-            let present = slots.members.compactMap { $0 }
-            return present.isEmpty ? nil : present
+    /// Gathers the responses of a JSON-RPC batch; the last one completes it.
+    private final class BatchCollector: Sendable {
+        struct Member: Sendable {
+            var reply: Reply
+            /// The id the response carries.
+            let id: RequestID?
+            /// Built on the reader (a listing, an error), not by a handler.
+            let fromReader: Bool
         }
-    }
 
-    /// The batch reply. Each member fits `maxBytes` alone; if together they do not, the
-    /// largest are replaced by the error a single response that does not fit gets, until the
-    /// reply fits. If that cannot make it fit — many members, each smaller than that error —
-    /// every member is answered with that error under its own id: the client can settle every
-    /// request, and the reply is then bounded by the ids the client sent, not by `maxBytes`.
-    static func join(_ members: [Member], maxBytes: Int) -> [UInt8]? {
-        guard !members.isEmpty else { return nil }
-        var frames = members.map(\.frame)
-        // Brackets and commas.
-        var total = frames.reduce(1) { $0 + $1.count + 1 }
-        func tooLarge(_ index: Int) -> [UInt8] {
-            Frame.error(id: members[index].id, .responseTooLarge(bytes: frames[index].count, limit: maxBytes, inBatch: true))
+        /// Holds the reservation through the handoff to the sink, including size replacements.
+        final class Completed: Sendable {
+            let members: [Member]
+            let legacyOwner: (any LegacyHTTPResponder)?
+            private let budget: BatchReplyBudget
+            private let reservedBytes: Int
+
+            init(members: [Member], budget: BatchReplyBudget, reservedBytes: Int, legacyOwner: (any LegacyHTTPResponder)?) {
+                self.members = members
+                self.legacyOwner = legacyOwner
+                self.budget = budget
+                self.reservedBytes = reservedBytes
+            }
+
+            deinit { budget.release(reservedBytes) }
         }
-        while total > maxBytes, let largest = frames.indices.max(by: { frames[$0].count < frames[$1].count }) {
-            let error = tooLarge(largest)
-            guard error.count < frames[largest].count else { break }
-            total -= frames[largest].count - error.count
-            frames[largest] = error
+
+        private enum RetainedMember {
+            case reply(Member)
+            case overloaded(RequestID?, fromReader: Bool)
+
+            var response: Member {
+                switch self {
+                case .reply(let member): member
+                case .overloaded(let id, let fromReader):
+                    Member(reply: Reply(frame: Frame.error(id: id, .overloaded("too many bytes waiting for legacy batch replies"))),
+                           id: id, fromReader: fromReader)
+                }
+            }
         }
-        if total > maxBytes { frames = frames.indices.map(tooLarge) }
-        var batch: [UInt8] = [0x5B]
-        batch.reserveCapacity(total)
-        for (index, frame) in frames.enumerated() {
-            if index > 0 { batch.append(0x2C) }
-            batch.append(contentsOf: frame)
+
+        private struct Slots {
+            var members: [RetainedMember?]
+            var settled: [Bool]
+            var remaining: Int
+            var reservedBytes = 0
         }
-        batch.append(0x5D)
-        return batch
+
+        private let budget: BatchReplyBudget
+        private let slots: Mutex<Slots>
+        let legacyOwner: (any LegacyHTTPResponder)?
+
+        init(slots count: Int, budget: BatchReplyBudget, legacyOwner: (any LegacyHTTPResponder)? = nil) {
+            self.budget = budget
+            self.legacyOwner = legacyOwner
+            slots = Mutex(Slots(members: Array(repeating: nil, count: count), settled: Array(repeating: false, count: count), remaining: count))
+        }
+
+        deinit { budget.release(slots.withLock { $0.reservedBytes }) }
+
+        /// Holds ordinary replies only while they wait for another slot. Once the last slot
+        /// settles, moves them and their reservation to the code sending the batch.
+        func fill(_ slot: Int, _ member: Member?) -> Completed? {
+            let completed: (members: [RetainedMember?], reservedBytes: Int)? = slots.withLock { slots in
+                guard !slots.settled[slot] else { return nil }
+                slots.settled[slot] = true
+                slots.remaining -= 1
+                if let member {
+                    let bytes = member.reply.frame.count
+                    if slots.remaining == 0 {
+                        slots.members[slot] = .reply(member)
+                    } else if budget.reserve(bytes) {
+                        slots.members[slot] = .reply(member)
+                        slots.reservedBytes += bytes
+                    } else {
+                        slots.members[slot] = .overloaded(member.id, fromReader: member.fromReader)
+                    }
+                }
+                guard slots.remaining == 0 else { return nil }
+                defer {
+                    slots.members = []
+                    slots.reservedBytes = 0
+                }
+                return (slots.members, slots.reservedBytes)
+            }
+            guard let completed else { return nil }
+            let members = completed.members.compactMap { $0?.response }
+            guard !members.isEmpty || legacyOwner != nil else { return nil }
+            return Completed(members: members, budget: budget, reservedBytes: completed.reservedBytes, legacyOwner: legacyOwner)
+        }
+
+        /// Replaces the largest members with size errors until the batch fits. If that fails,
+        /// every member gets a size error under its own id. Only the last surviving initialize
+        /// result can change the session when the batch is queued.
+        static func join(_ members: [Member], maxBytes: Int, strict: Bool = false) -> Reply? {
+            guard !members.isEmpty else { return nil }
+            var members = members
+            // Brackets and commas.
+            var total = members.reduce(1) { $0 + $1.reply.frame.count + 1 }
+            func tooLarge(_ member: Member) -> Member {
+                let error = Frame.error(
+                    id: member.id, .responseTooLarge(bytes: member.reply.frame.count, limit: maxBytes, inBatch: true))
+                return Member(reply: Reply(frame: error), id: member.id, fromReader: member.fromReader)
+            }
+            if strict, total > maxBytes {
+                // Error sizes depend on the encoded ID. A smaller result can save
+                // more bytes than a larger one, whose replacement might even grow.
+                let reductions = members.enumerated().compactMap {
+                    index, member -> (index: Int, replacement: Member, saved: Int)? in
+                    let replacement = tooLarge(member)
+                    let saved = member.reply.frame.count - replacement.reply.frame.count
+                    guard saved > 0 else { return nil }
+                    return (index, replacement, saved)
+                }.sorted { $0.saved > $1.saved }
+                for (index, replacement, saved) in reductions {
+                    members[index] = replacement
+                    total -= saved
+                    if total <= maxBytes { break }
+                }
+                guard total <= maxBytes else { return nil }
+            } else if !strict {
+                while total > maxBytes,
+                    let largest = members.indices.max(by: { members[$0].reply.frame.count < members[$1].reply.frame.count })
+                {
+                    let error = tooLarge(members[largest])
+                    guard error.reply.frame.count < members[largest].reply.frame.count else { break }
+                    total -= members[largest].reply.frame.count - error.reply.frame.count
+                    members[largest] = error
+                }
+                if total > maxBytes {
+                    members = members.map(tooLarge)
+                    total = members.reduce(1) { $0 + $1.reply.frame.count + 1 }
+                }
+            }
+            var batch: [UInt8] = [0x5B]
+            batch.reserveCapacity(total)
+            for (index, member) in members.enumerated() {
+                if index > 0 { batch.append(0x2C) }
+                batch.append(contentsOf: member.reply.frame)
+            }
+            batch.append(0x5D)
+            let session = members.last(where: { $0.reply.session != nil })?.reply.session
+            return Reply(frame: batch, session: session)
+        }
     }
 }
 

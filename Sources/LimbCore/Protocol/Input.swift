@@ -69,8 +69,9 @@ public struct ElicitRequest: Sendable, Hashable, WireEncodable {
     public func encode(to writer: inout JSONWriter, profile: RevisionProfile) {
         writer.beginObject()
         switch mode {
-        case .form(let requestedSchema):
+        case .form(var requestedSchema):
             if profile.urlElicitation { writer.field("mode", "form") }
+            if requestedSchema["properties"] == nil { requestedSchema["properties"] = [:] }
             writer.field("message", message)
             writer.field("requestedSchema", requestedSchema)
         case .url(let url):
@@ -136,6 +137,13 @@ public struct SamplingResult: Sendable, Hashable, JSONDecodable {
     public var content: JSONValue
     public var model: String
     public var stopReason: String?
+
+    public init(role: Role, content: JSONValue, model: String, stopReason: String? = nil) {
+        self.role = role
+        self.content = content
+        self.model = model
+        self.stopReason = stopReason
+    }
 
     public init(json: JSONValue) throws(JSONDecodingError) {
         let object = try JSONObject(json: json)

@@ -46,8 +46,11 @@ public struct JSONParseError: Error, Sendable, Equatable, CustomStringConvertibl
 
 /// Limits and strictness for parsing. Every parser is attack surface, so the limits are on by default.
 public struct JSONParseOptions: Sendable {
-    /// Maximum nesting of arrays and objects. Values above `depthCeiling` have no effect.
-    public var maxDepth: Int
+    /// Maximum nesting of arrays and objects. Negative values become zero.
+    /// Values above `depthCeiling` have no effect.
+    public var maxDepth: Int {
+        didSet { if maxDepth < 0 { maxDepth = 0 } }
+    }
     /// The deepest nesting any parse accepts, whatever `maxDepth` says.
     ///
     /// The parser itself could go deeper — it does not recurse. The value it returns cannot:
@@ -58,14 +61,17 @@ public struct JSONParseOptions: Sendable {
     public static let depthCeiling = 256
     /// Maximum number of values in the whole document. Bounds memory amplification:
     /// `[0,0,0,…]` costs two input bytes but a full `JSONValue` per element.
-    public var maxNodes: Int
+    /// Negative values become zero.
+    public var maxNodes: Int {
+        didSet { if maxNodes < 0 { maxNodes = 0 } }
+    }
     /// Reject objects that repeat a key. Parsers disagree on which duplicate wins, which is
     /// a known way to smuggle a value past one component and into another.
     public var rejectDuplicateKeys: Bool
 
     public init(maxDepth: Int = 128, maxNodes: Int = 1_000_000, rejectDuplicateKeys: Bool = true) {
-        self.maxDepth = maxDepth
-        self.maxNodes = maxNodes
+        self.maxDepth = max(0, maxDepth)
+        self.maxNodes = max(0, maxNodes)
         self.rejectDuplicateKeys = rejectDuplicateKeys
     }
 
@@ -82,8 +88,7 @@ public enum JSON {
         /// Limb's own strict parser and encoder. The default.
         case limb
         /// `JSONSerialization`, selected by the package trait `FoundationJSON`. A fallback:
-        /// it is slower and does not keep number text, reject duplicate keys or refuse
-        /// trailing commas.
+        /// it is slower and accepts duplicate keys and trailing commas.
         case foundation
     }
 
@@ -100,16 +105,29 @@ public enum JSON {
     public static func parse(
         _ bytes: Span<UInt8>, options: JSONParseOptions = .default
     ) throws(JSONParseError) -> JSONValue {
+        #if FoundationJSON
+        try validateUTF8(bytes)
+        return try FoundationJSON.parse(bytes, options: options)
+        #else
+        return try parseStrict(bytes, options: options)
+        #endif
+    }
+
+    /// Preserve number text and enforce the supplied limits on protocol input even when
+    /// the Foundation codec is selected for general JSON parsing.
+    package static func parseStrict(
+        _ bytes: Span<UInt8>, options: JSONParseOptions = .default
+    ) throws(JSONParseError) -> JSONValue {
+        try validateUTF8(bytes)
+        return try parseValidated(bytes, options: options)
+    }
+
+    private static func validateUTF8(_ bytes: Span<UInt8>) throws(JSONParseError) {
         do {
             _ = try UTF8Span(validating: bytes)
         } catch {
             throw JSONParseError(kind: .invalidUTF8, offset: error.byteOffsets.lowerBound)
         }
-        #if FoundationJSON
-        return try FoundationJSON.parse(bytes, options: options)
-        #else
-        return try parseValidated(bytes, options: options)
-        #endif
     }
 
     public static func parse(
@@ -127,6 +145,10 @@ public enum JSON {
         #else
         try parseValidated(text.utf8Span.span, options: options)
         #endif
+    }
+
+    static func parseStrict(_ text: String) throws(JSONParseError) -> JSONValue {
+        try parseValidated(text.utf8Span.span, options: .default)
     }
 
     static func parseValidated(
@@ -332,7 +354,7 @@ private func expectLiteral(
     index &+= 4
 }
 
-private func parseNumber(_ bytes: Span<UInt8>, _ index: inout Int) throws(JSONParseError) -> JSONNumber {
+func parseNumber(_ bytes: Span<UInt8>, _ index: inout Int) throws(JSONParseError) -> JSONNumber {
     let start = index
     let count = bytes.count
     var cursor = index

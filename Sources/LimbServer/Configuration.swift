@@ -1,17 +1,19 @@
 public import LimbCore
 
 /// Resource budgets. They are on by default: overload must produce a clear error, not unbounded
-/// memory or an endless wait.
+/// memory or an endless wait. A server stores an effective copy of these limits. Negative
+/// limits become zero, and `maxConcurrentHandlers` always allows at least one handler.
 public struct ServerBudgets: Sendable {
     /// Handlers running at once; further requests wait in the admission queue.
     public var maxConcurrentHandlers: Int
-    /// Requests waiting for a handler slot, by count and by total frame bytes. A connection whose
-    /// peer is behind on reading has the same limits to itself, apart from everyone else.
+    /// Requests waiting for a handler slot, by count and bytes. Single frames cost their received
+    /// length. Batch members cost their individual compact JSON encoding. A connection whose
+    /// peer is behind on reading has these limits to itself, apart from everyone else.
     public var maxQueuedRequests: Int
     public var maxQueuedBytes: Int
     /// Largest incoming frame.
     public var maxFrameBytes: Int
-    /// Largest outgoing response. A successful result is never truncated; exceeding this is an error.
+    /// Largest outgoing response or subscription acknowledgment. Exceeding this is an error.
     ///
     /// A `2025-03-26` batch reply is held to it as a whole: its largest members are replaced by
     /// that error. When even that cannot make it fit, every member gets the error under its own
@@ -20,7 +22,11 @@ public struct ServerBudgets: Sendable {
     public var maxResponseBytes: Int
     /// Largest JSON-RPC batch (`2025-03-26` only).
     public var maxBatchItems: Int
-    /// Bytes waiting to be written before handlers feel backpressure.
+    /// Bytes waiting to be written before handlers feel backpressure. The server also uses
+    /// this value as a separate, shared limit on encoded replies retained by incomplete
+    /// `2025-03-26` batches across all its connections. A member that cannot be retained is
+    /// represented by its bounded ID and becomes an overload error when the batch is assembled.
+    /// At zero, only the last member, which can be assembled immediately, avoids that limit.
     public var maxOutboundBytes: Int
     /// Concurrent `subscriptions/listen` streams per connection.
     public var maxSubscriptions: Int
@@ -32,9 +38,9 @@ public struct ServerBudgets: Sendable {
     /// Entries in a request's `inputResponses` (`2026-07-28`). A handler asks for a handful;
     /// a request with more is refused with `-32602`.
     public var maxInputResponses: Int
-    /// Longest request id, in bytes of its text. Every answer echoes the id, so this is what
-    /// keeps every error small; a request with a longer id is refused with `-32600` and a null
-    /// id. Keep it well below a sixteenth of the transport's urgent reserve.
+    /// Maximum UTF-8 size of a request ID after JSON encoding. For a string, the enclosing quotes
+    /// are fixed overhead and do not count toward the limit. An oversized request ID is rejected
+    /// with `-32600` and a null ID. Keep this limit well below a sixteenth of the urgent reserve.
     public var maxRequestIDBytes: Int
 
     public init(
@@ -66,6 +72,21 @@ public struct ServerBudgets: Sendable {
     public static let network = ServerBudgets(
         maxConcurrentHandlers: 64, maxQueuedRequests: 256, maxQueuedBytes: 128 << 20, maxFrameBytes: 4 << 20,
         maxResponseBytes: 16 << 20, maxBatchItems: 32, maxOutboundBytes: 32 << 20, maxSubscriptions: 16)
+
+    mutating func normalize() {
+        maxConcurrentHandlers = max(1, maxConcurrentHandlers)
+        maxQueuedRequests = max(0, maxQueuedRequests)
+        maxQueuedBytes = max(0, maxQueuedBytes)
+        maxFrameBytes = max(0, maxFrameBytes)
+        maxResponseBytes = max(0, maxResponseBytes)
+        maxBatchItems = max(0, maxBatchItems)
+        maxOutboundBytes = max(0, maxOutboundBytes)
+        maxSubscriptions = max(0, maxSubscriptions)
+        maxSubscribedResources = max(0, maxSubscribedResources)
+        maxSubscribedResourceBytes = max(0, maxSubscribedResourceBytes)
+        maxInputResponses = max(0, maxInputResponses)
+        maxRequestIDBytes = max(0, maxRequestIDBytes)
+    }
 }
 
 /// How handlers are scheduled.
@@ -112,13 +133,22 @@ public struct ServerConfiguration: Sendable {
     public var listCache = CachePolicy(ttlMilliseconds: 0, scope: .public)
     /// Default cache hints for `resources/read`; a resource can override them.
     public var resourceCache = CachePolicy(ttlMilliseconds: 0, scope: .private)
-    /// Items per page of a list result; `nil` returns everything in one page.
+    /// Items per page of a list result. `nil` returns everything in one page, and a server
+    /// treats a supplied value below one as one.
     public var pageSize: Int?
     public var parseOptions = JSONParseOptions()
-    /// How long `requestState` stays valid. Elicitation waits for a person, hence minutes.
+    /// In-memory tool schema documents keyed by absolute URI. Unresolved references fail
+    /// registration. URI resolution performs no I/O.
+    public var schemaResources: [String: JSONValue] = [:]
+    /// Maximum nesting of JSON objects and arrays in a typed tool result.
+    /// Zero permits scalars, and values above `JSONParseOptions.depthCeiling` use that ceiling.
+    public var maxToolOutputDepth = 128
+    /// How long `requestState` stays valid. A server treats negative values as zero.
+    /// Elicitation waits for a person, hence minutes.
     public var requestStateLifetimeSeconds = 900
     /// The most a `requestState` may hold before sealing. Answers from earlier rounds travel in
     /// it, so this bounds what one request can make the client carry back and forth.
+    /// A server treats negative values as zero.
     public var maxRequestStateBytes = 1 << 20
     /// Protects `requestState`. `nil` uses a random key that lives as long as the process, which
     /// is right for stdio; a server behind a load balancer must supply a shared key.
@@ -134,11 +164,10 @@ public struct ServerConfiguration: Sendable {
     /// Zero, negative values and NaN cancel them at once; `.infinity` waits as long as they take.
     /// A peer found to be gone ends the wait early.
     public var shutdownGraceSeconds: Double = 5
-    /// After the input ended and handlers are done: how long the writer may write nothing before
-    /// the peer is given up on. A peer that keeps its end open without reading must not keep the
-    /// server alive; one that takes at least a kilobyte per this interval is still reading.
-    /// That is approximate where room appears in larger steps: on Linux a pipe frees space a
-    /// 4 KiB page at a time, so a peer reading less than that per interval may be given up on.
+    /// After the input ended and handlers are done: how long the writer may go without a
+    /// successful write before `run` returns. The writer uses 1 KiB pieces while draining.
+    /// Actual progress depends on the operating system's buffer and any write already in
+    /// progress. A pipe or socket can require the peer to free more than 1 KiB at a time.
     /// Zero, negative values and NaN do not wait for a peer that is not reading; `.infinity`
     /// waits as long as it takes.
     public var outputDrainSeconds: Double = 5
@@ -149,13 +178,31 @@ public struct ServerConfiguration: Sendable {
     /// sent reaches it escaped and shortened, and a connection reports each kind of peer
     /// misbehaviour a limited number of times.
     public var diagnostics: @Sendable (String) -> Void = ServerConfiguration.standardErrorDiagnostics
+    package var beforeAdmission: (@Sendable (RequestID) -> Void)?
 
     public init(info: Implementation) {
         self.info = info
     }
 
+    func normalized() -> Self {
+        var configuration = self
+        configuration.budgets.normalize()
+        configuration.pageSize = pageSize.map { max(1, $0) }
+        configuration.maxRequestStateBytes = max(0, maxRequestStateBytes)
+        configuration.requestStateLifetimeSeconds = max(0, requestStateLifetimeSeconds)
+        configuration.maxToolOutputDepth = min(max(0, maxToolOutputDepth), JSONParseOptions.depthCeiling)
+        return configuration
+    }
+
     var handlerLimit: Int { execution == .serial ? 1 : max(1, budgets.maxConcurrentHandlers) }
     var legacyVersions: [ProtocolVersion] {
         supportedVersions.filter { RevisionProfile.profile(for: $0)?.hasInitialize == true }
+    }
+
+    package func legacyProfile(offered: ProtocolVersion?) -> RevisionProfile? {
+        let versions = legacyVersions
+        // Echo the offer when supported, otherwise select our newest legacy revision.
+        let selected = offered.flatMap { versions.contains($0) ? $0 : nil } ?? versions.max()
+        return selected.flatMap { RevisionProfile.profile(for: $0) }
     }
 }

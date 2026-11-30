@@ -1,6 +1,7 @@
 /// A JSON-RPC error object.
 ///
 /// Throw one from a handler to answer with a protocol error instead of a result.
+/// On modern MCP, Limb maps reserved codes that do not apply to the operation to internal error.
 public struct MCPError: Error, Sendable, Equatable, CustomStringConvertible {
     public var code: Int
     public var message: String
@@ -43,6 +44,8 @@ extension MCPError {
         public static let responseTooLarge = -31002
         /// A request this server sent to the client went unanswered for too long.
         public static let requestTimedOut = -31003
+        /// The transport refused a request destined for the client.
+        public static let requestDeliveryFailed = -31004
     }
 
     public static func parseError(_ detail: String) -> MCPError {
@@ -99,6 +102,10 @@ extension MCPError {
         MCPError(code: Code.requestTimedOut, message: "The client did not answer \(method) within \(seconds) seconds")
     }
 
+    public static func requestDeliveryFailed(method: String) -> MCPError {
+        MCPError(code: Code.requestDeliveryFailed, message: "Could not send \(method) to the client")
+    }
+
     /// `URLElicitationRequiredError` (`2025-11-25`): the request cannot be served until the user
     /// has completed these URL-mode elicitations; the client may retry it afterwards. Throw it
     /// from a handler. Each elicitation must be in URL mode, and its `elicitationId` is how a
@@ -144,10 +151,14 @@ extension MCPError {
 
 extension MCPError: JSONEncodable {
     public func encode(to writer: inout JSONWriter) {
-        writer.beginObject()
-        writer.field("code", code)
+        Self.beginEncoding(code: code, to: &writer)
         writer.field("message", message)
         writer.field("data", data)
         writer.endObject()
+    }
+
+    static func beginEncoding(code: Int, to writer: inout JSONWriter) {
+        writer.beginObject()
+        writer.field("code", code)
     }
 }
