@@ -30,7 +30,7 @@ public struct HTTPClientOptions: Sendable {
     public var negotiateLegacy = false
 
     public init(
-        clientInfo: Implementation = .init(name: "Limb", version: "0.0.1"),
+        clientInfo: Implementation = .init(name: "Limb", version: "0.1.0"),
         timeout: Duration = .seconds(15), maxPending: Int = 128,
         maxFrameBytes: Int = 8 * 1024 * 1024, maxBufferedBytes: Int = 64 * 1024 * 1024,
         inputHandlers: ClientInputHandlers? = nil, bearerToken: String? = nil,
@@ -43,7 +43,7 @@ public struct HTTPClientOptions: Sendable {
     }
 
     public init(
-        clientInfo: Implementation = .init(name: "Limb", version: "0.0.1"),
+        clientInfo: Implementation = .init(name: "Limb", version: "0.1.0"),
         timeout: Duration = .seconds(15), maxPending: Int = 128,
         maxFrameBytes: Int = 8 * 1024 * 1024, maxBufferedBytes: Int = 64 * 1024 * 1024,
         inputHandlers: ClientInputHandlers? = nil, bearerToken: String? = nil,

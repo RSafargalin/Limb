@@ -3,31 +3,37 @@
   <img alt="Limb" src="./assets/limb-logo-white-1200.png#gh-dark-mode-only" width="360">
 </h1>
 
-Limb — Swift-пакет для создания серверов и клиентов [Model Context Protocol](https://modelcontextprotocol.io/).
-Поддерживаются обмен через стандартный ввод и вывод (stdio) и Streamable HTTP.
-Limb находится на стадии предварительной версии.
+**English** · [Русский](README.ru.md)
 
-## Возможности
+Limb is a Swift package for building [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) servers and clients. Both roles support stdio and Streamable HTTP. The stdio client is available on macOS.
 
-- Регистрация инструментов, ресурсов, шаблонов URI и промптов.
-- Описание инструментов через `@Tool` или вручную через `ToolDefinition`.
-- Генерация JSON Schema из Swift-типов с `@Schema` и проверка аргументов перед вызовом обработчика.
-- Подписки, уведомления, прогресс и отмена в пределах возможностей используемой ревизии MCP.
-- Вызовы сервера в памяти через `LimbTesting` для тестов вашего приложения.
+## Features
 
-| Транспорт | Ревизии MCP |
+- Register tools, resources, URI templates, and prompts.
+- Define tools with `@Tool` or manually with `ToolDefinition`.
+- Generate JSON Schema from Swift types with `@Schema` and validate arguments before invoking handlers.
+- Call tools, read resources, fetch prompts, and request completions from a Swift client.
+- Use subscriptions, notifications, progress, and cancellation where supported by the negotiated MCP revision.
+- Exercise your server in memory with `LimbTesting`.
+
+| Transport | MCP revisions |
 | --- | --- |
 | stdio | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
 | Streamable HTTP | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
 
-## Требования
+The user guide includes examples for each feature and the configuration reference. [Limb 0.1.0 documentation](docs/README.md)
 
-Для локального примера ниже нужны macOS 26 или новее и Swift 6.2 или новее.
+- [Server and catalog](docs/server.md) · [Client operations and input](docs/client.md)
+- [Transports and SSE](docs/transports.md) · [OAuth and server authorization](docs/authorization.md)
+- [Schemas and testing](docs/schema-and-testing.md) · [Option defaults](docs/configuration.md)
 
-## Установка
+## Requirements
 
-Добавьте Limb в зависимости вашего пакета и подключите продукт `Limb` к нужной цели.
-Ниже целиком манифест `Package.swift` для примера `EchoServer`.
+The examples below require macOS 26 or later and Swift 6.2 or later.
+
+## Installation
+
+Add Limb as a package dependency and include the `Limb` product in your target. The `EchoServer` example uses this `Package.swift`.
 
 ```swift
 // swift-tools-version: 6.2
@@ -37,7 +43,7 @@ let package = Package(
     name: "EchoServer",
     platforms: [.macOS(.v26)],
     dependencies: [
-        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.0.1-rc"),
+        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.1.0"),
     ],
     targets: [
         .executableTarget(
@@ -48,14 +54,14 @@ let package = Package(
 )
 ```
 
-## Пример stdio-сервера
+## stdio example
 
-Создайте `Sources/EchoServer/EchoServer.swift` рядом с манифестом.
+In the directory containing `Package.swift`, create `Sources/EchoServer/EchoServer.swift`.
 
 ```swift
 import Limb
 
-/// Возвращает переданный текст.
+/// Returns the supplied text.
 @Tool(readOnly: true)
 struct Echo {
     func call(text: String) -> String {
@@ -74,11 +80,9 @@ struct EchoServer {
 }
 ```
 
-Из каталога пакета выполните `swift build`. Команда `swift build --show-bin-path`
-выведет путь к каталогу, в котором находится бинарник `EchoServer`.
+From the package directory, run `swift build`. Run `swift build --show-bin-path` to find the directory containing the `EchoServer` executable.
 
-Для MCP-клиента, который использует конфигурацию `mcpServers`, добавьте запись
-и подставьте абсолютный путь к бинарнику.
+If your MCP client uses an `mcpServers` configuration, add the following entry with the absolute path to the executable.
 
 ```json
 {
@@ -90,22 +94,39 @@ struct EchoServer {
 }
 ```
 
-После подключения вызовите инструмент `echo` с аргументом `{"text":"Привет"}`.
-Сервер вернёт переданный текст.
+After connecting, call the `echo` tool with `{"text":"Hello"}`. It returns the supplied text.
+
+A Swift client on macOS can launch the same server using its absolute path. Call this function from a separate target that depends on `Limb`.
+
+```swift
+import Limb
+
+func runEcho(executable: String) async throws {
+    let client = try await Client.connect(stdio: StdioServer(executable: executable))
+    do {
+        let result = try await client.callTool("echo", arguments: ["text": "Hello"])
+        print(result.value.content)
+    } catch {
+        await client.close()
+        throw error
+    }
+    await client.close()
+}
+```
 
 ## Streamable HTTP
 
-HTTP-клиент и сервер доступны в продуктах `LimbHTTPClient` и `LimbHTTPServer` текущих исходников. Для использования добавьте нужный продукт в зависимости цели. HTTP-возможности могут отсутствовать в опубликованной версии из примера выше; при работе с этой копией исходников можно указать локальную зависимость `.package(path: "/absolute/path/to/Limb")`.
+Add `LimbHTTPClient` or `LimbHTTPServer` to the target that uses Streamable HTTP.
 
-Пример HTTP-сервера входит в репозиторий. Запустите его из каталога Limb:
+From the Limb repository, run the included HTTP server example.
 
 ```sh
 swift run LimbHTTPServerExample
 ```
 
-Сервер слушает `127.0.0.1`, выбирает свободный порт и выводит URL вида `http://127.0.0.1:<port>/mcp`. Для остановки закройте стандартный ввод, например нажатием Ctrl-D. Исходный код примера: [Examples/LimbHTTPServerExample/main.swift](Examples/LimbHTTPServerExample/main.swift).
+The server listens on `127.0.0.1`, selects an available port, and prints a URL like `http://127.0.0.1:<port>/mcp`. Close standard input with Ctrl-D to stop the server. [HTTP server example source](Examples/LimbHTTPServerExample/main.swift)
 
-Для клиента добавьте `.product(name: "Limb", package: "Limb")` и `.product(name: "LimbHTTPClient", package: "Limb")` в зависимости исполняемой цели и передайте ей URL, выведенный сервером:
+In your client executable target, depend on `.product(name: "Limb", package: "Limb")` and `.product(name: "LimbHTTPClient", package: "Limb")`. Pass the URL printed by the server as the first argument to the executable.
 
 ```swift
 import Foundation
@@ -122,7 +143,7 @@ struct EchoClient {
         }
         let client = try await Client.connect(http: HTTPServerEndpoint(url))
         do {
-            let result = try await client.callTool("echo", arguments: ["text": "Привет"])
+            let result = try await client.callTool("echo", arguments: ["text": "Hello"])
             print(result.value.content)
         } catch {
             await client.close()
@@ -133,17 +154,20 @@ struct EchoClient {
 }
 ```
 
-По умолчанию клиент использует `2026-07-28`. Для старого сервера задайте, например, `HTTPClientOptions(legacyVersion: .v2025_11_25)` в аргументе `options` метода `connect`. Автоматический переход к старому протоколу после отклонения discovery включается явно через `negotiateLegacy`.
+The client uses `2026-07-28` by default. To connect to a server that requires an older revision, pass options such as `HTTPClientOptions(legacyVersion: .v2025_11_25)` to `connect`. Set `negotiateLegacy` to opt into a legacy handshake if the server rejects discovery.
 
-`HTTPServer` слушает только IPv4 loopback; настройка `allowedOrigins` управляет разрешёнными значениями заголовка Origin. Для legacy SSE серверные потоки и ограниченное по объёму и времени воспроизведение включаются отдельно через `HTTPServerConfiguration`; сохранение событий между перезапусками не предусмотрено. Клиент умеет возобновлять поддерживаемые legacy SSE-потоки при наличии идентификаторов событий; это не гарантия восстановления любого прерванного запроса.
+`HTTPServer` binds to IPv4 loopback. Use `allowedOrigins` to control accepted `Origin` header values. Legacy SSE streams and replay use separate settings in `HTTPServerConfiguration`. Replay has size and time limits and is stored in memory. The client can resume supported legacy SSE streams when event IDs are available.
 
-HTTP-клиент поддерживает фиксированный bearer-токен и настраиваемый OAuth coordinator. Встроенный OAuth требует от приложения настройки браузера, выбора доверенного сервера авторизации и политики субъекта; учётные данные координатора хранятся в памяти. Сервер предоставляет интерфейс проверки токенов и политики доступа, но само приложение отвечает за проверку токенов и настройку авторизации. Фиксированный bearer-токен клиента допускается только для HTTPS или HTTP на числовом loopback-адресе.
+### Authorization
 
-## Вклад в проект
+The HTTP client accepts a fixed bearer token over HTTPS or HTTP on a numeric loopback address. For built-in OAuth, configure an `HTTPAuthorizationCoordinator` in `HTTPClientOptions` with the profile for your MCP revision. The application supplies browser integration, selects a trusted authorization server, and configures subject verification. The coordinator keeps credentials in memory. On the server, the application supplies token verification and access policy.
 
-Сборка из исходников, оформление баг-репортов и порядок подачи изменений описаны
-в [CONTRIBUTING.md](CONTRIBUTING.md).
+Metadata discovery follows the selected profile. On MCP `2025-11-25` and `2026-07-28`, use `performWithOAuthScopeStepUp` to opt into repeating an operation after requesting additional permissions. Use it for operations that are safe to repeat.
 
-## Лицензия
+## Contributing
 
-Limb распространяется по лицензии [Apache License 2.0](LICENSE).
+The Russian-language contribution guide covers building from source, reporting bugs, and submitting changes. [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## License
+
+Limb is available under the Apache License 2.0. [LICENSE](LICENSE)
