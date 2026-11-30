@@ -170,11 +170,22 @@ func runOAuthConformance() async throws {
 private enum OAuthConformanceAdapter {
     static func run() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let scenario = env["MCP_CONFORMANCE_SCENARIO"],
-              ["auth/pre-registration", "auth/basic-cimd", "auth/scope-step-up", "auth/scope-retry-limit"].contains(scenario)
-        else { throw AdapterFailure.unsupportedScenario }
-        let isScopeScenario = scenario == "auth/scope-step-up" || scenario == "auth/scope-retry-limit"
-        let scopeObservations = isScopeScenario ? FixtureScopeObservations() : nil
+        guard let scenario = env["MCP_CONFORMANCE_SCENARIO"] else { throw AdapterFailure.unsupportedScenario }
+        let usesPublicRegistration: Bool
+        let scopeObservations: FixtureScopeObservations?
+        switch scenario {
+        case "auth/pre-registration", "auth/basic-cimd":
+            usesPublicRegistration = false
+            scopeObservations = nil
+        case "auth/scope-from-www-authenticate", "auth/scope-from-scopes-supported", "auth/scope-omitted-when-undefined":
+            usesPublicRegistration = true
+            scopeObservations = nil
+        case "auth/scope-step-up", "auth/scope-retry-limit":
+            usesPublicRegistration = true
+            scopeObservations = FixtureScopeObservations()
+        default:
+            throw AdapterFailure.unsupportedScenario
+        }
         let profile: OAuthProfile
         let legacy: ProtocolVersion?
         switch env["MCP_CONFORMANCE_PROTOCOL_VERSION"] {
@@ -227,7 +238,7 @@ private enum OAuthConformanceAdapter {
                 endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
                 accountKey: "conformance-local", timeout: .seconds(15)
             )
-        } else if isScopeScenario {
+        } else if usesPublicRegistration {
             registration = try OAuthRegistration(
                 id: "conformance-scope-registration", authority: .issuer(issuer),
                 clientID: "test-client-id", authentication: .none, redirectURI: callback.absoluteString

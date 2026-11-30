@@ -11,9 +11,18 @@ const cli = fileURLToPath(new URL("./required-matrix.mjs", import.meta.url));
 const versions = ["2025-11-25", "2026-07-28"];
 const codecs = ["default", "FoundationJSON"];
 const roles = ["server", "client"];
+const oauthScenarios = [
+  "auth/pre-registration",
+  "auth/basic-cimd",
+  "auth/scope-step-up",
+  "auth/scope-retry-limit",
+  "auth/scope-from-www-authenticate",
+  "auth/scope-from-scopes-supported",
+  "auth/scope-omitted-when-undefined",
+];
 const inventory = {
   server: ["tools-list", "dns-rebinding-protection"],
-  client: ["tools_call", "auth/pre-registration", "auth/basic-cimd", "auth/scope-step-up", "auth/scope-retry-limit"],
+  client: ["tools_call", ...oauthScenarios, "auth/token-endpoint-auth-none"],
 };
 const expected = { id: "test", name: "expected success" };
 const commit = "ab".repeat(20);
@@ -165,7 +174,7 @@ const [url] = process.argv.slice(2);
 assert.equal(process.argv.length, 3);
 const scenario = process.env.MCP_CONFORMANCE_SCENARIO;
 assert.equal(url, "http://127.0.0.1:9/mcp");
-const oauth = ["auth/pre-registration", "auth/basic-cimd", "auth/scope-step-up", "auth/scope-retry-limit"].includes(scenario);
+const oauth = ${JSON.stringify(oauthScenarios)}.includes(scenario);
 assert.equal(oauth ? "oauth" : "ordinary", profile);
 const revision = process.env.MCP_CONFORMANCE_PROTOCOL_VERSION;
 assert.ok(revision === "2025-11-25" || revision === "2026-07-28");
@@ -361,7 +370,7 @@ test("runs both frozen role inventories with both codecs and qualifies only pres
       assert.equal(row.wireRevision, dns ? null : revision);
       if (dns) assert.ok(row.wireReason);
       else assert.ok(row.wireSource);
-      const oauth = ["auth/pre-registration", "auth/basic-cimd", "auth/scope-step-up", "auth/scope-retry-limit"].includes(scenario);
+      const oauth = oauthScenarios.includes(scenario);
       assert.equal(row.fixture, [role, codec, oauth ? "oauth" : "ordinary"].join("-"));
       assert.deepEqual(row.checks.results, [
         { ...expected, status: "SUCCESS" },

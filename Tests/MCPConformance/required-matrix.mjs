@@ -16,7 +16,13 @@ const diagnosticSkipKinds = ['fixture_unqualified', 'dedicated_driver'];
 const codecs = ['default', 'FoundationJSON'];
 const statusNames = ['SUCCESS', 'INFO', 'WARNING', 'FAILURE', 'SKIPPED'];
 const oauthScenarios = new Set([
-  'auth/pre-registration', 'auth/basic-cimd', 'auth/scope-step-up', 'auth/scope-retry-limit',
+  'auth/pre-registration',
+  'auth/basic-cimd',
+  'auth/scope-step-up',
+  'auth/scope-retry-limit',
+  'auth/scope-from-www-authenticate',
+  'auth/scope-from-scopes-supported',
+  'auth/scope-omitted-when-undefined',
 ]);
 const dnsScenario = 'dns-rebinding-protection';
 const node = process.execPath;
