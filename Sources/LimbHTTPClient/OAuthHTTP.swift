@@ -191,7 +191,7 @@ struct OAuthHTTP: Sendable {
             throw OAuthError.transport
         }
         resolveCodeExchange?()
-        let bytes = Array(body.readableBytesView)
+        let bytes = Array(body.readableBytesView)[...]
         let options = JSONParseOptions(maxDepth: 16, maxNodes: 4_096)
         guard let object = try? JSON.parseStrict(bytes.span, options: options).objectValue else { throw malformed }
         return object

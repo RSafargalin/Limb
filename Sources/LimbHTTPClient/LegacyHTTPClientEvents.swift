@@ -55,7 +55,8 @@ final class LegacyHTTPReverseFrame: Sendable {
     }
 
     static func element(in payload: [UInt8], at index: Int) throws -> JSONValue {
-        let value = try ClientMessage.parseFrame(payload.span)
+        let frame = payload[...]
+        let value = try ClientMessage.parseFrame(frame.span)
         if case .array(let items) = value {
             guard items.indices.contains(index) else { throw HTTPExchangeFailure.protocolViolation }
             return items[index]
@@ -323,8 +324,9 @@ extension HTTPClientConfiguration {
                 }
                 try Self.checkLegacyActive(submission)
                 guard ContinuousClock.now < deadline else { throw HTTPClientError.deadlineExceeded }
+                let frame = payload[...]
                 let messages: [ClientMessage]
-                do { messages = try Self.decodeLegacyFrame(payload.span, acceptsBatch: acceptsBatch, responseID: id) }
+                do { messages = try Self.decodeLegacyFrame(frame.span, acceptsBatch: acceptsBatch, responseID: id) }
                 catch { throw HTTPExchangeFailure.protocolViolation }
                 let size = payload.count
                 var reverseFrame: LegacyHTTPReverseFrame?

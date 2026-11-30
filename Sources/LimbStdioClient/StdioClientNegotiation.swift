@@ -43,7 +43,7 @@ public struct StdioClientOptions: Sendable {
     public var recovery: StdioRecoveryOptions?
 
     public init(
-        clientInfo: Implementation = .init(name: "Limb", version: "0.1.0"),
+        clientInfo: Implementation = .init(name: "Limb", version: "0.1.1"),
         timeout: Duration = .seconds(15), discoveryTimeout: Duration = .seconds(5),
         maxFrameBytes: Int = 8 * 1024 * 1024, maxPending: Int = 128,
         inputHandlers: ClientInputHandlers? = nil, legacyVersion: ProtocolVersion? = nil,
@@ -435,7 +435,8 @@ extension StdioClientTransport {
 func stdioIdentity(_ info: Implementation, profile: RevisionProfile) throws -> JSONValue {
     var writer = JSONWriter()
     info.encode(to: &writer, profile: profile)
-    return try JSON.parseStrict(writer.bytes.span)
+    let bytes = writer.bytes[...]
+    return try JSON.parseStrict(bytes.span)
 }
 
 func stdioRequestParams(

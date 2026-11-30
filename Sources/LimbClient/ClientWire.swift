@@ -106,7 +106,7 @@ enum ClientWire {
         guard result.content.count == 1, case .text(let text, _, _) = result.content[0] else {
             throw JSONDecodingError("expected structured content or one text block containing JSON")
         }
-        let bytes = Array(text.utf8)
+        let bytes = Array(text.utf8)[...]
         do { return try parse(bytes.span) }
         catch { throw error.nested(in: "text").nested(in: "[0]").nested(in: "content") }
     }

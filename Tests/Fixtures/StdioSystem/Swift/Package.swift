@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "StdioSystemPeer",
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS(.v15)],
     traits: [.trait(name: "FoundationJSON")],
     dependencies: [
         .package(name: "Limb", path: "../../../..", traits: [

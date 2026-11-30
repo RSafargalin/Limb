@@ -386,8 +386,9 @@ extension Client {
     private nonisolated static func toolArguments<T: JSONEncodable>(_ arguments: T) throws(ClientResponseError) -> JSONObject {
         var writer = JSONWriter()
         arguments.encode(to: &writer)
+        let bytes = writer.bytes[...]
         do {
-            return try JSONObject(json: ClientWire.parse(writer.bytes.span))
+            return try JSONObject(json: ClientWire.parse(bytes.span))
         } catch {
             throw .invalidToolArguments(error)
         }

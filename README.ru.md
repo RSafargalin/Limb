@@ -22,7 +22,7 @@ Limb — Swift-пакет для создания серверов и клиен
 | stdio | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
 | Streamable HTTP | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
 
-В руководстве есть примеры для каждой возможности и справочник параметров. [Документация Limb 0.1.0](docs/README.ru.md)
+В руководстве есть примеры для каждой возможности и справочник параметров. [Документация Limb 0.1.1](docs/README.ru.md)
 
 - [Сервер и каталоги](docs/server.ru.md) · [Клиентские операции и ввод](docs/client.ru.md)
 - [Транспорты и SSE](docs/transports.ru.md) · [OAuth и авторизация сервера](docs/authorization.ru.md)
@@ -30,7 +30,7 @@ Limb — Swift-пакет для создания серверов и клиен
 
 ## Требования
 
-Для локального примера ниже нужны macOS 26 или новее и Swift 6.2 или новее.
+Локальный пример ниже рассчитан на macOS 15 или новее. Для сборки нужен Swift 6.2 или новее.
 
 ## Установка
 
@@ -43,9 +43,9 @@ import PackageDescription
 
 let package = Package(
     name: "EchoServer",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.1.0"),
+        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.1.1"),
     ],
     targets: [
         .executableTarget(

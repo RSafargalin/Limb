@@ -1,8 +1,10 @@
-# Limb 0.1.0 user guide
+# Limb 0.1.1 user guide
 
 **English** · [Русский](README.ru.md) · [Project README](../README.md)
 
-Use Swift 6.2 or later. The runnable examples target macOS 26 or later. Add the package dependency from the [installation example](../README.md#installation) and select the products your target uses.
+Use Swift 6.2 or later. The runnable examples target macOS 15 or later. Add the package dependency from the [installation example](../README.md#installation) and select the products your target uses.
+
+When distributing a standalone executable for macOS 15, check its linked libraries with `otool -L`. If it links `@rpath/libswiftCompatibilitySpan.dylib`, ship that library from the build toolchain's `usr/lib/swift-6.2/macosx` directory in a location covered by the executable's runtime search paths. [Swift back-deployment guidance](https://github.com/apple/swift-collections/issues/732)
 
 | Product | Purpose | Example |
 | --- | --- | --- |

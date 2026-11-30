@@ -208,16 +208,19 @@ public struct JSONWriter: Sendable {
             bytes.append(0x30 &+ UInt8(truncatingIfNeeded: value))
             return
         }
-        var magnitude = value.magnitude
-        var digits = InlineArray<20, UInt8>(repeating: 0)
-        var position = 20
-        repeat {
-            position -= 1
-            digits[position] = 0x30 &+ UInt8(truncatingIfNeeded: magnitude % 10)
-            magnitude /= 10
-        } while magnitude != 0
         if value < 0 { bytes.append(0x2D) }
-        for index in position..<20 { bytes.append(digits[index]) }
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 20) { digits in
+            var magnitude = value.magnitude
+            var position = digits.endIndex
+            // Fill the suffix from least to most significant and read only initialized digits.
+            repeat {
+                position -= 1
+                let digit = 0x30 &+ UInt8(truncatingIfNeeded: magnitude % 10)
+                unsafe (digits.baseAddress! + position).initialize(to: digit)
+                magnitude /= 10
+            } while magnitude != 0
+            unsafe bytes.append(contentsOf: digits[position...])
+        }
     }
 
     /// Writes `string` in quotes, escaping only what JSON requires.
@@ -230,30 +233,39 @@ public struct JSONWriter: Sendable {
         if FoundationJSON.appendQuoted(string, to: &bytes) { return }
         #endif
         bytes.append(0x22)
-        let span = string.utf8Span.span
-        let count = span.count
-        var runStart = 0
-        var index = 0
-        let raw = span.bytes
-        while index < count {
-            while index &+ 8 <= count {
-                let word = unsafe raw.unsafeLoadUnaligned(fromByteOffset: index, as: UInt64.self)
-                if JSONWriter.needsEscape(word) { break }
-                index &+= 8
-            }
-            guard index < count else { break }
-            let byte = span[index]
-            if byte >= 0x20 && byte != 0x22 && byte != 0x5C {
-                index &+= 1
-                continue
-            }
-            appendRun(span, runStart, index)
-            appendEscape(byte)
-            index &+= 1
-            runStart = index
-        }
-        appendRun(span, runStart, count)
+        string.withUTF8ByteSpan { appendQuotedContents($0) }
         bytes.append(0x22)
+    }
+
+    private mutating func appendQuotedContents(_ span: Span<UInt8>) {
+        var runStart = 0
+        while runStart < span.count {
+            let index = Self.nextEscape(in: span, from: runStart)
+            appendRun(span, runStart, index)
+            guard index < span.count else { break }
+            appendEscape(span[index])
+            runStart = index &+ 1
+        }
+    }
+
+    /// Finds a quote, backslash, or control byte. Advances over clean runs eight bytes at a time.
+    static func nextEscape(in span: Span<UInt8>, from start: Int) -> Int {
+        span.withUnsafeBufferPointer { buffer in
+            let raw = UnsafeRawBufferPointer(buffer)
+            var index = start
+            while index < raw.count {
+                while index &+ 8 <= raw.count {
+                    let word = unsafe raw.loadUnaligned(fromByteOffset: index, as: UInt64.self)
+                    if needsEscape(word) { break }
+                    index &+= 8
+                }
+                guard index < raw.count else { break }
+                let byte = span[index]
+                if byte < 0x20 || byte == 0x22 || byte == 0x5C { break }
+                index &+= 1
+            }
+            return index
+        }
     }
 
     @inline(__always)

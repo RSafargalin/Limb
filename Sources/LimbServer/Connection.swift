@@ -223,7 +223,8 @@ public final class Connection: Sendable {
     }
 
     public func receive(_ frame: [UInt8]) {
-        receive(frame.span)
+        let bytes = frame[...]
+        receive(bytes.span)
     }
 
     /// An HTTP transport has validated the request envelope and standard headers.

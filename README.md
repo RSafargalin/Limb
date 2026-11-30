@@ -21,7 +21,7 @@ Limb is a Swift package for building [Model Context Protocol](https://modelconte
 | stdio | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
 | Streamable HTTP | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
 
-The user guide includes examples for each feature and the configuration reference. [Limb 0.1.0 documentation](docs/README.md)
+The user guide includes examples for each feature and the configuration reference. [Limb 0.1.1 documentation](docs/README.md)
 
 - [Server and catalog](docs/server.md) · [Client operations and input](docs/client.md)
 - [Transports and SSE](docs/transports.md) · [OAuth and server authorization](docs/authorization.md)
@@ -29,7 +29,7 @@ The user guide includes examples for each feature and the configuration referenc
 
 ## Requirements
 
-The examples below require macOS 26 or later and Swift 6.2 or later.
+The examples below target macOS 15 or later and require Swift 6.2 or later to build.
 
 ## Installation
 
@@ -41,9 +41,9 @@ import PackageDescription
 
 let package = Package(
     name: "EchoServer",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.1.0"),
+        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.1.1"),
     ],
     targets: [
         .executableTarget(

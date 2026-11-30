@@ -123,32 +123,52 @@ public enum JSON {
     }
 
     private static func validateUTF8(_ bytes: Span<UInt8>) throws(JSONParseError) {
-        do {
-            _ = try UTF8Span(validating: bytes)
-        } catch {
-            throw JSONParseError(kind: .invalidUTF8, offset: error.byteOffsets.lowerBound)
+        if #available(macOS 26, *) {
+            do {
+                _ = try UTF8Span(validating: bytes)
+            } catch {
+                throw JSONParseError(kind: .invalidUTF8, offset: error.byteOffsets.lowerBound)
+            }
+        } else {
+            try bytes.withUnsafeBufferPointer { buffer throws(JSONParseError) in
+                var iterator = buffer.makeIterator()
+                var parser = Unicode.UTF8.ForwardParser()
+                var offset = 0
+                while true {
+                    switch parser.parseScalar(from: &iterator) {
+                    case .valid(let scalar): offset += scalar.count
+                    case .error: throw JSONParseError(kind: .invalidUTF8, offset: offset)
+                    case .emptyInput: return
+                    }
+                }
+            }
         }
     }
 
     public static func parse(
         _ bytes: [UInt8], options: JSONParseOptions = .default
     ) throws(JSONParseError) -> JSONValue {
-        try parse(bytes.span, options: options)
+        let storage = bytes[...]
+        return try parse(storage.span, options: options)
     }
 
     public static func parse(
         _ text: String, options: JSONParseOptions = .default
     ) throws(JSONParseError) -> JSONValue {
         // A String is valid UTF-8 by construction.
-        #if FoundationJSON
-        try FoundationJSON.parse(text.utf8Span.span, options: options)
-        #else
-        try parseValidated(text.utf8Span.span, options: options)
-        #endif
+        try text.withUTF8ByteSpan { span throws(JSONParseError) in
+            #if FoundationJSON
+            try FoundationJSON.parse(span, options: options)
+            #else
+            try parseValidated(span, options: options)
+            #endif
+        }
     }
 
     static func parseStrict(_ text: String) throws(JSONParseError) -> JSONValue {
-        try parseValidated(text.utf8Span.span, options: .default)
+        try text.withUTF8ByteSpan { span throws(JSONParseError) in
+            try parseValidated(span, options: .default)
+        }
     }
 
     static func parseValidated(
@@ -414,13 +434,15 @@ func parseNumber(_ bytes: Span<UInt8>, _ index: inout Int) throws(JSONParseError
     return JSONNumber(validatedLexeme: makeString(bytes, start, cursor))
 }
 
-/// The input was validated as UTF-8 up front and both bounds sit on ASCII bytes, so the slice
-/// is valid UTF-8 and needs no second validation.
+/// The input was validated as UTF-8 up front and both bounds sit on ASCII bytes.
 @inline(__always)
 private func makeString(_ bytes: Span<UInt8>, _ start: Int, _ end: Int) -> String {
     if start == end { return "" }
-    let slice = unsafe UTF8Span(unchecked: bytes.extracting(start..<end))
-    return String(copying: slice)
+    let slice = bytes.extracting(start..<end)
+    if #available(macOS 26, *) {
+        return String(copying: unsafe UTF8Span(unchecked: slice))
+    }
+    return slice.withUnsafeBufferPointer { String(decoding: $0, as: UTF8.self) }
 }
 
 private func parseString(
@@ -428,25 +450,14 @@ private func parseString(
 ) throws(JSONParseError) -> String {
     let count = bytes.count
     let start = index &+ 1
-    var cursor = start
-    let raw = bytes.bytes
-    // Fast path: no escapes. Skip eight clean bytes at a time.
-    while true {
-        while cursor &+ 8 <= count {
-            let word = unsafe raw.unsafeLoadUnaligned(fromByteOffset: cursor, as: UInt64.self)
-            if JSONWriter.needsEscape(word) { break }
-            cursor &+= 8
-        }
-        guard cursor < count else { throw JSONParseError(kind: .unexpectedEnd, offset: cursor) }
-        let byte = bytes[cursor]
-        if byte == 0x22 {
-            index = cursor &+ 1
-            return makeString(bytes, start, cursor)
-        }
-        if byte == 0x5C { break }
-        if byte < 0x20 { throw JSONParseError(kind: .controlCharacterInString, offset: cursor) }
-        cursor &+= 1
+    var cursor = JSONWriter.nextEscape(in: bytes, from: start)
+    guard cursor < count else { throw JSONParseError(kind: .unexpectedEnd, offset: cursor) }
+    let byte = bytes[cursor]
+    if byte == 0x22 {
+        index = cursor &+ 1
+        return makeString(bytes, start, cursor)
     }
+    guard byte == 0x5C else { throw JSONParseError(kind: .controlCharacterInString, offset: cursor) }
 
     // Slow path: unescape into the scratch buffer.
     state.scratch.removeAll(keepingCapacity: true)

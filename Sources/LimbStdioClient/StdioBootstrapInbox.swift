@@ -94,7 +94,8 @@ final class StdioBootstrapInbox: Sendable {
                         return
                     }
                     do {
-                        let value = try JSON.parseStrict(framer.buffer.span.extracting(range))
+                        let bytes = framer.buffer[range]
+                        let value = try JSON.parseStrict(bytes.span)
                         try receive(value, at: observed)
                     } catch ClientMessageError.malformedResponse(let id) {
                         record(id, nil, at: observed)
