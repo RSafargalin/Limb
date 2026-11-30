@@ -74,6 +74,7 @@ private enum OAuthMetadataFault: String, CaseIterable, Sendable {
 
 private enum OAuthTokenReply: Sendable {
     case grant(access: String, refresh: String?, scope: String? = nil)
+    case grantRequestedScopes(access: String)
     case rejected
     case lost
     case redirect
@@ -139,6 +140,10 @@ private actor OAuthFixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     private(set) var deniedTokenChecks = 0
     private var denyNextTokenCheck = false
     private(set) var registrations: [OAuthAuthority] = []
+    private(set) var browserDeadlines: [ContinuousClock.Instant] = []
+    private(set) var waitingForBrowserCancellation = false
+    private var refuseNextConsent = false
+    private var suspendNextConsent = false
 
     init(
         origin: String, resource: String, endpoint: String, authority: OAuthAuthority,
@@ -154,6 +159,10 @@ private actor OAuthFixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         self.fault = fault
         self.expectedCandidates = expectedCandidates
     }
+
+    func denyNextConsent() { refuseNextConsent = true }
+
+    func waitForCancellationOnNextConsent() { suspendNextConsent = true }
 
     func denyNextTokenEndpoint() { denyNextTokenCheck = true }
 
@@ -257,6 +266,13 @@ private actor OAuthFixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         let state = try #require(oauthQuery(url, "state").only)
         #expect(!state.isEmpty)
         browserURLs.append(url)
+        browserDeadlines.append(deadline)
+        if suspendNextConsent {
+            suspendNextConsent = false
+            waitingForBrowserCancellation = true
+            try await Task.sleep(until: deadline)
+            throw HTTPFixtureError("Browser wait reached its deadline before cancellation")
+        }
         let code = "fixture-code-\(browserURLs.count)"
         var response = [
             URLQueryItem(name: "code", value: code),
@@ -265,6 +281,11 @@ private actor OAuthFixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         if case .issuer(let issuer) = authority, profile == .r2026_07_28, callback != .absentIssuer {
             response.append(.init(name: "iss", value: callback == .otherIssuer ? issuer + "/" : issuer))
             if callback == .duplicateIssuer { response.append(.init(name: "iss", value: issuer)) }
+        }
+        if refuseNextConsent {
+            refuseNextConsent = false
+            response.removeFirst()
+            response.append(.init(name: "error", value: "access_denied"))
         }
         switch callback {
         case .duplicateState: response.append(.init(name: "state", value: state))
@@ -312,6 +333,8 @@ private final class OAuthFixture: Sendable {
         var refresh: [OAuthTokenReply]
         var releaseHeldReply = false
         var enteredHeldReply = false
+        var protectedOperation: (@Sendable (JSONValue, String, Set<String>) -> RawReply)?
+        var scopesByAuthorization: [String: Set<String>] = [:]
     }
 
     let discovery: OAuthDiscoveryCase
@@ -337,6 +360,12 @@ private final class OAuthFixture: Sendable {
     }
 
     func requireChallenge(_ required: Bool) { state.withLock { $0.demandChallenge = required } }
+    func serveProtectedOperation(
+        _ reply: @escaping @Sendable (JSONValue, String, Set<String>) -> RawReply
+    ) {
+        state.withLock { $0.protectedOperation = reply }
+    }
+
     var enteredHeldReply: Bool { state.withLock { $0.enteredHeldReply } }
     func releaseHeldReply() { state.withLock { $0.releaseHeldReply = true } }
 
@@ -371,10 +400,8 @@ private final class OAuthFixture: Sendable {
                 Issue.record("Unexpected OAuth token POST at \(request.target)")
                 return .fixed(status: 500)
             }
-            if grant == "authorization_code" {
-                await checkCodeExchange(request, host: host)
-            }
-            return await tokenReply(reply, origin: origin)
+            let requestedScope = grant == "authorization_code" ? await checkCodeExchange(request, host: host) : nil
+            return await tokenReply(reply, origin: origin, requestedScope: requestedScope)
         }
         Issue.record("Unexpected listener request: \(request.method) \(request.target)")
         return .fixed(status: 404)
@@ -384,6 +411,11 @@ private final class OAuthFixture: Sendable {
         guard request.method == "POST", let body = try? JSON.parse(request.body) else { return .fixed(status: 405) }
         let method = body["method"]?.stringValue
         if method == "notifications/initialized" { return .fixed(status: 202) }
+        if method == "tools/list", let operation = state.withLock({ $0.protectedOperation }) {
+            let authorization = request.headers["authorization"] ?? ""
+            let scopes = state.withLock { $0.scopesByAuthorization[authorization] ?? [] }
+            return operation(body, origin, scopes)
+        }
         if method == "tools/list", discovery == .modern {
             return .fixed(status: 403, fields: [
                 "WWW-Authenticate: Bearer error=\"insufficient_scope\", "
@@ -509,7 +541,7 @@ private final class OAuthFixture: Sendable {
         return .fixed(JSONValue.object(metadata).description)
     }
 
-    private func checkCodeExchange(_ request: OAuthWireRequest, host: OAuthFixtureHost) async {
+    private func checkCodeExchange(_ request: OAuthWireRequest, host: OAuthFixtureHost) async -> String? {
         let form = request.form
         func values(_ key: String) -> [String] {
             form.filter { $0.name == key }.compactMap(\.value)
@@ -519,12 +551,12 @@ private final class OAuthFixture: Sendable {
         guard let code = codes.only, code.hasPrefix("fixture-code-"),
               let index = Int(code.dropFirst("fixture-code-".count)) else {
             Issue.record("Code exchange did not use the browser's fixture code")
-            return
+            return nil
         }
         let urls = await host.browserURLs
         guard index > 0, index <= urls.count, let verifier = values("code_verifier").only else {
             Issue.record("Code exchange omitted its unique verifier or did not match a browser transaction")
-            return
+            return nil
         }
         let digest = Data(SHA256.hash(data: Data(verifier.utf8))).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
@@ -533,14 +565,16 @@ private final class OAuthFixture: Sendable {
         #expect((43...128).contains(verifier.utf8.count))
         #expect(oauthQuery(urls[index - 1], "code_challenge") == [digest])
         #expect(values("redirect_uri") == [oauthRedirect])
+        return oauthQuery(urls[index - 1], "scope").only
     }
 
-    private func tokenReply(_ reply: OAuthTokenReply, origin: String) async -> RawReply {
+    private func tokenReply(_ reply: OAuthTokenReply, origin: String, requestedScope: String?) async -> RawReply {
         switch reply {
         case .lost: return .lost
         case .redirect: return .fixed(status: 307, fields: ["Location: \(origin)/redirected-token"])
         case .rejected: return .fixed(#"{"error":"invalid_grant"}"#, status: 400)
         case .grant(let access, let refresh, let scope): return tokenGrant(access, refresh, scope)
+        case .grantRequestedScopes(let access): return tokenGrant(access, nil, requestedScope)
         case .held(let access, let refresh):
             state.withLock { $0.enteredHeldReply = true }
             let deadline = ContinuousClock.now + .seconds(8)
@@ -558,7 +592,11 @@ private final class OAuthFixture: Sendable {
     private func tokenGrant(_ access: String, _ refresh: String?, _ scope: String?) -> RawReply {
         var grant: JSONObject = ["access_token": .string(access), "token_type": "Bearer", "expires_in": 3600]
         if let refresh { grant["refresh_token"] = .string(refresh) }
-        if let scope { grant["scope"] = .string(scope) }
+        if let scope {
+            grant["scope"] = .string(scope)
+            let scopes = oauthScope(scope) ?? []
+            state.withLock { $0.scopesByAuthorization["Bearer \(access)"] = scopes }
+        }
         return .fixed(JSONValue.object(grant).description)
     }
 }
@@ -626,7 +664,7 @@ private func withOAuthFixture(
     }
 }
 
-private struct OAuthSession {
+private struct OAuthSession: Sendable {
     let url: URL
     let options: HTTPClientOptions
     let coordinator: HTTPAuthorizationCoordinator
@@ -1213,4 +1251,332 @@ extension BuiltinOAuthWireContractTests {
             #expect(peer.mcpRequests.last?.headers["authorization"] == "Bearer offline-consent-access")
         }
     }
+}
+
+extension BuiltinOAuthWireContractTests {
+    @Test(arguments: [OAuthDiscoveryCase.modern, .november])
+    fileprivate func scopeStepUpReplaysAndPreservesOldPermission(_ discovery: OAuthDiscoveryCase) async throws {
+        let required: Set<String> = discovery == .modern
+            ? ["tools.read", "tools.write", "old.permission", "new.permission"]
+            : ["old.permission", "new.permission"]
+        try await withOAuthFixture(discovery, consent: [
+            .grant(access: "original", refresh: nil, scope: "old.permission"),
+            .grantRequestedScopes(access: "expanded"),
+        ]) { fixture, peer, host, session in
+            let client = try await authorizedClient(fixture, session)
+            do {
+                fixture.serveProtectedOperation { envelope, origin, scopes in
+                    let requiredScope = envelope["params"]?["cursor"]?.stringValue == "old"
+                        ? "old.permission" : "new.permission"
+                    guard scopes.contains(requiredScope) else { return scopeStepUpDenial(origin, scope: requiredScope) }
+                    return scopeStepUpSuccess(envelope, profile: discovery.profile)
+                }
+
+                // A normal Client operation exposes the 403 to its caller without replaying.
+                let original = try await scopeStepUpFailure { try await client.listTools() }
+                #expect(original.challenges.first?.parameters["scope"] == "new.permission")
+                #expect(peer.scopeOperationRequests.map { $0.headers["authorization"] } == ["Bearer original"])
+                #expect(await host.browserURLs.count == 1)
+
+                let deadline = ContinuousClock.now + .seconds(5)
+                let attempts = Mutex<[ContinuousClock.Instant]>([])
+                let result = try await session.coordinator.performWithOAuthScopeStepUp(deadline: deadline) { instant in
+                    attempts.withLock { $0.append(instant) }
+                    _ = try await client.listTools()
+                    return "result from the protected operation"
+                }
+                #expect(result == "result from the protected operation")
+                #expect(attempts.withLock { $0 } == [deadline, deadline])
+                let urls = await host.browserURLs
+                #expect(urls.count == 2)
+                #expect(oauthScope(oauthQuery(try #require(urls.last), "scope").only) == required)
+                #expect(await host.browserDeadlines.last == deadline)
+                #expect(peer.tokenRequests.count == 2)
+
+                _ = try await client.listTools(cursor: "old")
+                #expect(peer.scopeOperationRequests.map { $0.headers["authorization"] } ==
+                    ["Bearer original", "Bearer original", "Bearer expanded", "Bearer expanded"])
+            } catch {
+                await client.close()
+                throw error
+            }
+            await client.close()
+        }
+    }
+
+    @Test(arguments: [OAuthDiscoveryCase.modern, .november], [0, 1, 2])
+    fileprivate func persistentScopeDenialStopsAtPolicyLimit(_ discovery: OAuthDiscoveryCase, _ limit: Int) async throws {
+        try await withOAuthFixture(discovery, consent: (0...limit).map {
+            .grant(access: "token-\($0)", refresh: nil, scope: "old.permission new.permission")
+        }) { fixture, peer, host, session in
+            let client = try await authorizedClient(fixture, session)
+            do {
+                let visits = Mutex(0)
+                fixture.serveProtectedOperation { _, origin, _ in
+                    let ordinal = visits.withLock { value in
+                        value += 1
+                        return value
+                    }
+                    return scopeStepUpDenial(origin, scope: "permission-\(ordinal)")
+                }
+                let deadline = ContinuousClock.now + .seconds(5)
+                let failure = try await scopeStepUpFailure {
+                    let operation: @Sendable (ContinuousClock.Instant) async throws -> Void = { instant in
+                        #expect(instant == deadline)
+                        _ = try await client.listTools()
+                    }
+                    switch limit {
+                    case 0:
+                        try await session.coordinator.performWithOAuthScopeStepUp(
+                            policy: .disabled, deadline: deadline, operation: operation
+                        )
+                    case 1:
+                        try await session.coordinator.performWithOAuthScopeStepUp(deadline: deadline, operation: operation)
+                    default:
+                        try await session.coordinator.performWithOAuthScopeStepUp(
+                            policy: .twice, deadline: deadline, operation: operation
+                        )
+                    }
+                }
+                #expect(failure.challenges.first?.parameters["scope"] == "permission-\(limit + 1)")
+                #expect(visits.withLock { $0 } == limit + 1)
+                #expect(await host.browserURLs.count == limit + 1)
+                #expect(peer.tokenRequests.count == limit + 1)
+                #expect(peer.scopeOperationRequests.map { $0.headers["authorization"] } ==
+                    (0...limit).map { "Bearer token-\($0)" })
+            } catch {
+                await client.close()
+                throw error
+            }
+            await client.close()
+        }
+    }
+
+    @Test
+    func novemberManualScopeSelectionRequiresPreviouslyGrantedPermission() async throws {
+        try await withOAuthFixture(.november, consent: [
+            .grant(access: "original", refresh: nil, scope: "old.permission"),
+            .grant(access: "expanded", refresh: nil, scope: "old.permission new.permission"),
+        ]) { fixture, peer, host, session in
+            let client = try await authorizedClient(fixture, session)
+            do {
+                fixture.serveProtectedOperation { _, origin, _ in scopeStepUpDenial(origin) }
+                let failure = try await scopeStepUpFailure { try await client.listTools() }
+                do {
+                    _ = try await session.recover(.authorize(scopes: ["new.permission"]), with: failure)
+                    Issue.record("November accepted an explicit selection that omitted a previously granted scope")
+                } catch {
+                    expectScopeOAuthError(error, .invalidScope)
+                }
+                #expect(await host.browserURLs.count == 1)
+                let fresh = try await scopeStepUpFailure { try await client.listTools() }
+                let outcome = try await session.recover(with: fresh)
+                #expect(outcome.requestedScopes == ["old.permission", "new.permission"])
+                #expect(outcome.grantedScopes == ["old.permission", "new.permission"])
+                #expect(peer.tokenRequests.count == 2)
+            } catch {
+                await client.close()
+                throw error
+            }
+            await client.close()
+        }
+    }
+}
+
+private func authorizedClient(_ fixture: OAuthFixture, _ session: OAuthSession) async throws -> Client {
+    _ = try await session.recover(with: session.challenge())
+    fixture.requireChallenge(false)
+    return try await Client.connect(http: .init(session.url), options: session.options)
+}
+
+private func scopeStepUpFailure<Value>(_ operation: () async throws -> Value) async throws -> HTTPAuthorizationFailure {
+    do {
+        _ = try await operation()
+    } catch let failure as HTTPAuthorizationFailure {
+        #expect(failure.status == 403)
+        return failure
+    }
+    throw HTTPFixtureError("Protected operation unexpectedly succeeded")
+}
+
+private func scopeStepUpDenial(_ origin: String, scope: String = "new.permission") -> RawReply {
+    .fixed(status: 403, fields: [
+        "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"\(scope)\", "
+            + "resource_metadata=\"\(origin)/metadata/prm\"",
+    ])
+}
+
+private func scopeStepUpSuccess(_ request: JSONValue, profile: OAuthProfile) -> RawReply {
+    let result: JSONValue = profile == .r2026_07_28 ? emptyTools : ["tools": []]
+    let response: JSONValue = ["jsonrpc": "2.0", "id": request["id"] ?? .null, "result": result]
+    return .fixed(response.description)
+}
+
+private func expectScopeOAuthError(_ error: any Error, _ expected: OAuthError) {
+    if case HTTPAuthorizationError.providerFailure(let cause) = error {
+        #expect(cause as? OAuthError == expected)
+    } else {
+        #expect(error as? OAuthError == expected)
+    }
+}
+
+private extension OAuthWirePeer {
+    var scopeOperationRequests: [OAuthWireRequest] {
+        mcpRequests.filter { (try? JSON.parse($0.body))?["method"]?.stringValue == "tools/list" }
+    }
+}
+
+extension BuiltinOAuthWireContractTests {
+    @Test(arguments: [OAuthDiscoveryCase.modern, .november], [false, true])
+    fileprivate func scopeStepUpStopsAfterConsentRefusalOrTaskCancellation(
+        _ discovery: OAuthDiscoveryCase, _ cancel: Bool
+    ) async throws {
+        try await withOAuthFixture(discovery) { fixture, peer, host, session in
+            try await withAuthorizedClient(fixture, session) { client in
+                fixture.serveProtectedOperation { _, origin, _ in scopeStepUpDenial(origin) }
+                if cancel { await host.waitForCancellationOnNextConsent() }
+                else { await host.denyNextConsent() }
+
+                let deadline = ContinuousClock.now + .seconds(5)
+                let operation = Task {
+                    try await session.coordinator.performWithOAuthScopeStepUp(policy: .twice, deadline: deadline) { _ in
+                        _ = try await client.listTools()
+                    }
+                }
+                defer { operation.cancel() }
+                if cancel {
+                    let startLimit = deadline - .seconds(1)
+                    while !(await host.waitingForBrowserCancellation), ContinuousClock.now < startLimit {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    try #require(await host.waitingForBrowserCancellation)
+                    operation.cancel()
+                }
+                switch await operation.result {
+                case .success:
+                    Issue.record("Recovery returned a result after interrupted consent")
+                case .failure(let error):
+                    if cancel { expectScopeCancellation(error) }
+                    else { expectScopeOAuthError(error, .consentDenied) }
+                }
+                #expect(await host.browserURLs.count == 2)
+                #expect(peer.tokenRequests.count == 1)
+                #expect(peer.scopeOperationRequests.count == 1)
+            }
+        }
+    }
+
+    @Test
+    func scopeStepUpChecksDeadlineBeforeOperationAndBeforeReportingSuccess() async throws {
+        try await withOAuthFixture { _, _, host, session in
+            await #expect {
+                try await session.coordinator.performWithOAuthScopeStepUp(deadline: .now - .seconds(1)) { _ in
+                    Issue.record("An already expired operation started")
+                }
+            } throws: { error in
+                if case HTTPAuthorizationError.timeout = error { return true }
+                return false
+            }
+
+            let deadline = ContinuousClock.now + .milliseconds(100)
+            await #expect {
+                try await session.coordinator.performWithOAuthScopeStepUp(deadline: deadline) { instant in
+                    #expect(instant == deadline)
+                    try await Task.sleep(until: instant + .milliseconds(10))
+                    return 1
+                }
+            } throws: { error in
+                if case HTTPAuthorizationError.timeout = error { return true }
+                return false
+            }
+            #expect(await host.browserURLs.isEmpty)
+        }
+    }
+
+    @Test
+    func scopeStepUpDoesNotStartAuthorizationAfter401() async throws {
+        try await withOAuthFixture { _, peer, host, session in
+            do {
+                try await session.coordinator.performWithOAuthScopeStepUp(deadline: .now + .seconds(5)) { _ in
+                    try await session.connect()
+                }
+                Issue.record("Initial operation unexpectedly succeeded")
+            } catch let failure as HTTPAuthorizationFailure {
+                #expect(failure.status == 401)
+            }
+            #expect(peer.mcpRequests.count == 1)
+            #expect(await host.browserURLs.isEmpty)
+            #expect(peer.tokenRequests.isEmpty)
+        }
+    }
+
+    @Test(arguments: [OAuthDiscoveryCase.modern, .november])
+    fileprivate func scopeStepUpSkipsForeignOwnerAndIneligibleChallenges(_ discovery: OAuthDiscoveryCase) async throws {
+        try await withOAuthFixture(discovery) { fixture, peer, host, session in
+            try await withAuthorizedClient(fixture, session) { client in
+                let settings = try OAuthProviderSettings(
+                    endpoint: host.endpoint, resourceIdentifier: host.resource, profile: discovery.profile,
+                    accountKey: oauthAccount, timeout: .seconds(10)
+                )
+                let foreign = try HTTPAuthorizationCoordinator.oauth(
+                    settings: settings, authoritySelector: host, browser: host, subjectPolicy: .acceptUnverified
+                )
+                fixture.serveProtectedOperation { _, origin, _ in scopeStepUpDenial(origin) }
+                let failure = try await scopeStepUpFailure { try await client.listTools() }
+                do {
+                    let foreignFailure = try await scopeStepUpFailure {
+                        try await foreign.performWithOAuthScopeStepUp(deadline: .now + .seconds(5)) { _ in
+                            throw failure
+                        }
+                    }
+                    #expect(foreignFailure.challenges.first?.selector == failure.challenges.first?.selector)
+                } catch {
+                    await foreign.close()
+                    throw error
+                }
+                await foreign.close()
+
+                let invalidHeaders = [
+                    "Bearer error=\"insufficient_scope\"",
+                    "Bearer error=\"insufficient_scope\", scope=\"scope  with-double-space\"",
+                    "Bearer error=\"insufficient_scope\", scope=\"\"",
+                    "Bearer error=\"invalid_token\", scope=\"new.permission\"",
+                    "Bearer error=\"insufficient_scope\", scope=\"new.permission\", Bearer realm=\"another\"",
+                    "Bearer error=\"insufficient_scope\", scope=\"\(String(repeating: "s", count: 1_025))\"",
+                ]
+                for header in invalidHeaders {
+                    fixture.serveProtectedOperation { _, _, _ in
+                        .fixed(status: 403, fields: ["WWW-Authenticate: \(header)"])
+                    }
+                    let preserved = try await scopeStepUpFailure {
+                        try await session.coordinator.performWithOAuthScopeStepUp(deadline: .now + .seconds(5)) { _ in
+                            try await client.listTools()
+                        }
+                    }
+                    #expect(preserved.rawWWWAuthenticate == [header])
+                }
+                #expect(await host.browserURLs.count == 1)
+                #expect(peer.tokenRequests.count == 1)
+                #expect(peer.scopeOperationRequests.count == invalidHeaders.count + 1)
+            }
+        }
+    }
+}
+
+private func withAuthorizedClient(
+    _ fixture: OAuthFixture, _ session: OAuthSession, operation: (Client) async throws -> Void
+) async throws {
+    let client = try await authorizedClient(fixture, session)
+    do {
+        try await operation(client)
+    } catch {
+        await client.close()
+        throw error
+    }
+    await client.close()
+}
+
+private func expectScopeCancellation(_ error: any Error) {
+    if case HTTPAuthorizationError.cancelled = error { return }
+    #expect(error is CancellationError)
 }

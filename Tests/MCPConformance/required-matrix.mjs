@@ -15,7 +15,9 @@ const legacyRevisions = ['2025-03-26', '2025-06-18'];
 const diagnosticSkipKinds = ['fixture_unqualified', 'dedicated_driver'];
 const codecs = ['default', 'FoundationJSON'];
 const statusNames = ['SUCCESS', 'INFO', 'WARNING', 'FAILURE', 'SKIPPED'];
-const oauthScenarios = new Set(['auth/pre-registration', 'auth/basic-cimd']);
+const oauthScenarios = new Set([
+  'auth/pre-registration', 'auth/basic-cimd', 'auth/scope-step-up', 'auth/scope-retry-limit',
+]);
 const dnsScenario = 'dns-rebinding-protection';
 const node = process.execPath;
 const reporter = fileURLToPath(new URL('./release-report.mjs', import.meta.url));

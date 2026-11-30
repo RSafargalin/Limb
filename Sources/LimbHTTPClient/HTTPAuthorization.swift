@@ -48,6 +48,19 @@ public struct AuthorizationCandidate: Sendable {
     }
 }
 public enum AuthorizationAction: Sendable { case refresh, authorize(scopes: Set<String>?) }
+public enum OAuthScopeStepUpPolicy: Sendable {
+    case disabled
+    case once
+    case twice
+
+    fileprivate var limit: Int {
+        switch self {
+        case .disabled: 0
+        case .once: 1
+        case .twice: 2
+        }
+    }
+}
 public struct AuthorizationOutcome: Sendable {
     public let requestedScopes: Set<String>?
     public let grantedScopes: Set<String>?
@@ -65,6 +78,10 @@ public struct HTTPAuthorizationFailure: Error, Sendable {
     public let rawWWWAuthenticate: [String]
     public let challenges: [HTTPAuthenticationChallenge]
     public let recovery: AuthorizationRecoveryHandle?
+
+    fileprivate var bearerChallenges: [HTTPAuthenticationChallenge] {
+        challenges.filter { $0.valid && $0.scheme.lowercased() == "bearer" }
+    }
 }
 public struct AuthorizationRecoveryHandle: Sendable {
     public let requestURL: String
@@ -93,6 +110,7 @@ public struct AuthorizationRecoveryContext: Sendable {
     public let profile: OAuthProfile
     public let phase: AuthorizationPhase
     public let selectedChallenge: HTTPAuthenticationChallenge
+    let status: Int
 }
 
 /// Shared by clients for exactly one endpoint, resource and account.
@@ -223,12 +241,51 @@ public actor HTTPAuthorizationCoordinator {
             throw HTTPAuthorizationError.staleContext
         }
     }
+    /// Runs a caller-approved operation which is safe to execute repeatedly after an OAuth scope step-up.
+    ///
+    /// Each invocation receives the same absolute deadline. The operation must cooperate with
+    /// cancellation and enforce the deadline on its I/O.
+    public func performWithOAuthScopeStepUp<Value: Sendable>(
+        policy: OAuthScopeStepUpPolicy = .once,
+        deadline: ContinuousClock.Instant,
+        operation: @Sendable (ContinuousClock.Instant) async throws -> Value
+    ) async throws -> Value {
+        var remaining = policy.limit
+        while true {
+            try check(generation, deadline: deadline)
+            let value: Value
+            do {
+                value = try await operation(deadline)
+            } catch let failure as HTTPAuthorizationFailure {
+                guard remaining > 0, oauthClient != nil,
+                      failure.status == 403, !failure.challengesTruncated,
+                      let handle = failure.recovery, handle.owner == identity, handle.profile == binding.profile,
+                      handle.profile == .r2025_11_25 || handle.profile == .r2026_07_28
+                else { throw failure }
+
+                let challenges = failure.bearerChallenges
+                guard challenges.count == 1, let challenge = challenges.first,
+                      challenge.parameters["error"] == "insufficient_scope",
+                      let scope = challenge.parameters["scope"], (try? OAuthScope.parse(scope)) != nil
+                else { throw failure }
+
+                try check(generation, deadline: deadline)
+                _ = try await authorize(failure, selector: challenge.selector, action: .authorize(scopes: nil),
+                                        deadline: deadline)
+                remaining -= 1
+                continue
+            }
+            try check(generation, deadline: deadline)
+            return value
+        }
+    }
+
     public func authorize(_ failure: HTTPAuthorizationFailure, selector: ChallengeSelector?, action: AuthorizationAction,
                           deadline: ContinuousClock.Instant) async throws -> AuthorizationOutcome {
         guard let handle = failure.recovery, handle.owner == identity, !handle.consumption.isConsumed else { throw HTTPAuthorizationError.staleContext }
         let end = min(deadline, handle.expiresAt)
         try checkRecovery(handle, deadline: end)
-        let eligible = failure.challenges.filter { $0.valid && $0.scheme.lowercased() == "bearer" }
+        let eligible = failure.bearerChallenges
         let selected: HTTPAuthenticationChallenge
         if let selector {
             guard let match = eligible.first(where: { $0.selector == selector }) else { throw HTTPAuthorizationError.unsupportedChallenge }
@@ -240,7 +297,8 @@ public actor HTTPAuthorizationCoordinator {
         if oauthClient == nil, case .refresh = action, credential == nil { throw HTTPAuthorizationError.staleContext }
         guard handle.consumption.consume() else { throw HTTPAuthorizationError.staleContext }
         let context = AuthorizationRecoveryContext(resourceIdentifier: binding.resourceIdentifier,
-            requestURL: handle.requestURL, profile: handle.profile, phase: handle.phase, selectedChallenge: selected)
+            requestURL: handle.requestURL, profile: handle.profile, phase: handle.phase, selectedChallenge: selected,
+            status: failure.status)
         if let oauthClient {
             return try await authorizeBuiltInOAuth(oauthClient, handle: handle, context: context, action: action, deadline: end)
         }

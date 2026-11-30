@@ -11,6 +11,7 @@ private enum AdapterFailure: String, Error {
     case unexpectedAnonymousSuccess, unexpectedChallenge, authorizationFailure
     case unexpectedAuthority, browserFailure, authenticatedConnectFailure
     case listFailure, unexpectedToolList, toolCallFailure, unexpectedToolResult
+    case unexpectedScopeAttempts, unexpectedScopeFailure
 }
 
 private struct RunnerRegistration: Decodable {
@@ -61,6 +62,16 @@ private struct FixtureOrigin: Sendable {
     }
 }
 
+private actor FixtureScopeObservations {
+    private(set) var authorizations = 0
+    private(set) var operations = 0
+    private(set) var failures: [HTTPAuthorizationFailure] = []
+
+    func authorize() { authorizations += 1 }
+    func beginOperation() { operations += 1 }
+    func record(_ failure: HTTPAuthorizationFailure) { failures.append(failure) }
+}
+
 private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     let endpoint: String
     let resourceOrigin: FixtureOrigin
@@ -68,6 +79,7 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     let issuer: String
     let registeredClient: OAuthRegistration?
     let callback: URL
+    let scopeObservations: FixtureScopeObservations?
 
     func select(
         resource: String, profile: OAuthProfile, candidates: [OAuthAuthorityCandidate],
@@ -129,6 +141,7 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
             configuration.dnsOverride = ["localhost": "127.0.0.1"]
         }
         let browser = HTTPClient(configuration: configuration)
+        await scopeObservations?.authorize()
         let target: URL
         do {
             let request = HTTPClientRequest(url: url.absoluteString)
@@ -157,12 +170,11 @@ func runOAuthConformance() async throws {
 private enum OAuthConformanceAdapter {
     static func run() async throws {
         let env = ProcessInfo.processInfo.environment
-        let useMetadataDocument: Bool
-        switch env["MCP_CONFORMANCE_SCENARIO"] {
-        case "auth/pre-registration": useMetadataDocument = false
-        case "auth/basic-cimd": useMetadataDocument = true
-        default: throw AdapterFailure.unsupportedScenario
-        }
+        guard let scenario = env["MCP_CONFORMANCE_SCENARIO"],
+              ["auth/pre-registration", "auth/basic-cimd", "auth/scope-step-up", "auth/scope-retry-limit"].contains(scenario)
+        else { throw AdapterFailure.unsupportedScenario }
+        let isScopeScenario = scenario == "auth/scope-step-up" || scenario == "auth/scope-retry-limit"
+        let scopeObservations = isScopeScenario ? FixtureScopeObservations() : nil
         let profile: OAuthProfile
         let legacy: ProtocolVersion?
         switch env["MCP_CONFORMANCE_PROTOCOL_VERSION"] {
@@ -185,7 +197,7 @@ private enum OAuthConformanceAdapter {
 
         let issuer: String
         let preregistration: RunnerRegistration?
-        if useMetadataDocument {
+        if scenario != "auth/pre-registration" {
             issuer = try await discoverFixtureIssuer(endpoint: endpoint, url: url, resourceOrigin: resourceOrigin)
             preregistration = nil
         } else {
@@ -215,6 +227,15 @@ private enum OAuthConformanceAdapter {
                 endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
                 accountKey: "conformance-local", timeout: .seconds(15)
             )
+        } else if isScopeScenario {
+            registration = try OAuthRegistration(
+                id: "conformance-scope-registration", authority: .issuer(issuer),
+                clientID: "test-client-id", authentication: .none, redirectURI: callback.absoluteString
+            )
+            settings = try OAuthProviderSettings(
+                endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
+                accountKey: "conformance-local", timeout: .seconds(15)
+            )
         } else {
             registration = nil
             let document = try OAuthClientIDMetadataDocument(
@@ -228,7 +249,7 @@ private enum OAuthConformanceAdapter {
         }
         let host = FixtureHost(
             endpoint: endpoint, resourceOrigin: resourceOrigin, issuerOrigin: issuerOrigin,
-            issuer: issuer, registeredClient: registration, callback: callback
+            issuer: issuer, registeredClient: registration, callback: callback, scopeObservations: scopeObservations
         )
         let coordinator = try HTTPAuthorizationCoordinator.oauth(
             settings: settings, authoritySelector: host, browser: host, subjectPolicy: .acceptUnverified
@@ -237,7 +258,14 @@ private enum OAuthConformanceAdapter {
         options.authorizationCoordinator = coordinator
         options.authorizationProfile = profile
         do {
-            try await connectAndCall(url, options: options, coordinator: coordinator)
+            if let scopeObservations {
+                try await exerciseScope(
+                    url, options: options, coordinator: coordinator, scenario: scenario,
+                    expectedRevision: env["MCP_CONFORMANCE_PROTOCOL_VERSION"] ?? "", observations: scopeObservations
+                )
+            } else {
+                try await connectAndCall(url, options: options, coordinator: coordinator)
+            }
         } catch {
             await coordinator.close()
             throw error
@@ -245,7 +273,7 @@ private enum OAuthConformanceAdapter {
         await coordinator.close()
     }
 
-    // The CIMD scenario supplies only the resource URL. Pin the single local issuer
+    // The CIMD and scope scenarios supply only the resource URL. Pin the single local issuer
     // before constructing the fixture's origin policy. The SDK still performs discovery.
     private static func discoverFixtureIssuer(
         endpoint: String, url: URL, resourceOrigin: FixtureOrigin
@@ -279,6 +307,120 @@ private enum OAuthConformanceAdapter {
         }
         try await client.shutdown()
         return issuer
+    }
+
+    private static func exerciseScope(
+        _ url: URL, options: HTTPClientOptions, coordinator: HTTPAuthorizationCoordinator,
+        scenario: String, expectedRevision: String, observations: FixtureScopeObservations
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(15)
+        var client: Client?
+        do {
+            do {
+                let anonymous = try await Client.connect(http: .init(url), options: options)
+                client = anonymous
+                try reportScopeNegotiation(anonymous, scenario: scenario, expectedRevision: expectedRevision)
+                _ = try await anonymous.listTools()
+                throw AdapterFailure.unexpectedAnonymousSuccess
+            } catch let failure as HTTPAuthorizationFailure where failure.status == 401 {
+                _ = try await coordinator.authorize(
+                    failure, selector: nil, action: .authorize(scopes: nil), deadline: deadline
+                )
+            }
+
+            if scenario == "auth/scope-retry-limit" {
+                try await exerciseRetryLimit(
+                    url, client: client, options: options, coordinator: coordinator, deadline: deadline,
+                    expectedRevision: expectedRevision, observations: observations
+                )
+            } else {
+                let authenticated: Client
+                if let client {
+                    authenticated = client
+                } else {
+                    let connected = try await Client.connect(http: .init(url), options: options)
+                    client = connected
+                    try reportScopeNegotiation(connected, scenario: scenario, expectedRevision: expectedRevision)
+                    authenticated = connected
+                }
+                try await exerciseSuccessfulStepUp(
+                    authenticated, coordinator: coordinator, deadline: deadline, observations: observations
+                )
+            }
+        } catch {
+            await client?.close()
+            throw error
+        }
+        await client?.close()
+    }
+
+    private static func reportScopeNegotiation(
+        _ client: Client, scenario: String, expectedRevision: String
+    ) throws {
+        try reportNegotiation(scenario: scenario, requested: expectedRevision, client: client)
+        guard client.protocolVersion.rawValue == expectedRevision else { throw AdapterFailure.unsupportedRevision }
+    }
+
+    private static func exerciseSuccessfulStepUp(
+        _ client: Client, coordinator: HTTPAuthorizationCoordinator, deadline: ContinuousClock.Instant,
+        observations: FixtureScopeObservations
+    ) async throws {
+        try await requireFixtureTool(client)
+        let result = try await coordinator.performWithOAuthScopeStepUp(deadline: deadline) { attemptDeadline in
+            await observations.beginOperation()
+            do {
+                return try await client.callTool(
+                    "test-tool", options: .init(timeout: ContinuousClock.now.duration(to: attemptDeadline))
+                ).value
+            } catch let failure as HTTPAuthorizationFailure {
+                await observations.record(failure)
+                throw failure
+            }
+        }
+        guard !result.isError, result.content == [.text("test")] else { throw AdapterFailure.unexpectedToolResult }
+        guard await observations.authorizations == 2, await observations.operations == 2,
+              await observations.failures.map(\.status) == [403]
+        else { throw AdapterFailure.unexpectedScopeAttempts }
+        try await requireFixtureTool(client)
+        print("Scope step-up completed with two authorization requests and preserved access to tools/list")
+    }
+
+    private static func exerciseRetryLimit(
+        _ url: URL, client: Client?, options: HTTPClientOptions, coordinator: HTTPAuthorizationCoordinator,
+        deadline: ContinuousClock.Instant, expectedRevision: String, observations: FixtureScopeObservations
+    ) async throws {
+        do {
+            try await coordinator.performWithOAuthScopeStepUp(policy: .twice, deadline: deadline) { attemptDeadline in
+                await observations.beginOperation()
+                let timeout = ContinuousClock.now.duration(to: attemptDeadline)
+                do {
+                    if let client {
+                        _ = try await client.listTools(options: .init(timeout: timeout))
+                    } else {
+                        var attemptOptions = options
+                        attemptOptions.timeout = timeout
+                        let connected = try await Client.connect(http: .init(url), options: attemptOptions)
+                        await connected.close()
+                        try reportScopeNegotiation(
+                            connected, scenario: "auth/scope-retry-limit", expectedRevision: expectedRevision
+                        )
+                    }
+                } catch let failure as HTTPAuthorizationFailure {
+                    await observations.record(failure)
+                    throw failure
+                }
+            }
+            throw AdapterFailure.unexpectedScopeFailure
+        } catch let failure as HTTPAuthorizationFailure {
+            let denials = await observations.failures
+            guard await observations.authorizations == 3, await observations.operations == 3,
+                  denials.map(\.status) == [403, 403, 403]
+            else { throw AdapterFailure.unexpectedScopeAttempts }
+            guard failure.status == 403, let challenge = denials.last?.challenges.first,
+                  failure.challenges.first?.selector == challenge.selector
+            else { throw AdapterFailure.unexpectedScopeFailure }
+        }
+        print("Scope retry limit stopped after three protected operation visits and three authorization requests with HTTP 403")
     }
 
     private static func connectAndCall(
@@ -323,7 +465,7 @@ private enum OAuthConformanceAdapter {
         await client.close()
     }
 
-    private static func invokeFixtureTool(_ client: Client) async throws {
+    private static func requireFixtureTool(_ client: Client) async throws {
         let names: [String]
         do {
             names = try await client.listTools().value.items.map(\.name)
@@ -331,6 +473,10 @@ private enum OAuthConformanceAdapter {
             throw AdapterFailure.listFailure
         }
         guard names.contains("test-tool") else { throw AdapterFailure.unexpectedToolList }
+    }
+
+    private static func invokeFixtureTool(_ client: Client) async throws {
+        try await requireFixtureTool(client)
         let expectedContent: Bool
         do {
             let result = try await client.callTool("test-tool").value

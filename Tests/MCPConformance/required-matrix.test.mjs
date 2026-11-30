@@ -13,7 +13,7 @@ const codecs = ["default", "FoundationJSON"];
 const roles = ["server", "client"];
 const inventory = {
   server: ["tools-list", "dns-rebinding-protection"],
-  client: ["tools_call", "auth/pre-registration", "auth/basic-cimd"],
+  client: ["tools_call", "auth/pre-registration", "auth/basic-cimd", "auth/scope-step-up", "auth/scope-retry-limit"],
 };
 const expected = { id: "test", name: "expected success" };
 const commit = "ab".repeat(20);
@@ -165,11 +165,12 @@ const [url] = process.argv.slice(2);
 assert.equal(process.argv.length, 3);
 const scenario = process.env.MCP_CONFORMANCE_SCENARIO;
 assert.equal(url, "http://127.0.0.1:9/mcp");
-const oauth = ["auth/pre-registration", "auth/basic-cimd"].includes(scenario);
+const oauth = ["auth/pre-registration", "auth/basic-cimd", "auth/scope-step-up", "auth/scope-retry-limit"].includes(scenario);
 assert.equal(oauth ? "oauth" : "ordinary", profile);
 const revision = process.env.MCP_CONFORMANCE_PROTOCOL_VERSION;
 assert.ok(revision === "2025-11-25" || revision === "2026-07-28");
-const legacyFailureMode = mode === "failures" && revision === "2025-11-25" && scenario !== "auth/basic-cimd";
+const legacyFailureMode = mode === "failures" && revision === "2025-11-25"
+  && ["tools_call", "auth/pre-registration"].includes(scenario);
 if (!legacyFailureMode || profile !== "oauth") {
   console.log(JSON.stringify({
     kind: "limb-client-negotiation", scenario, requestedProtocolVersion: revision,
@@ -360,7 +361,7 @@ test("runs both frozen role inventories with both codecs and qualifies only pres
       assert.equal(row.wireRevision, dns ? null : revision);
       if (dns) assert.ok(row.wireReason);
       else assert.ok(row.wireSource);
-      const oauth = ["auth/pre-registration", "auth/basic-cimd"].includes(scenario);
+      const oauth = ["auth/pre-registration", "auth/basic-cimd", "auth/scope-step-up", "auth/scope-retry-limit"].includes(scenario);
       assert.equal(row.fixture, [role, codec, oauth ? "oauth" : "ordinary"].join("-"));
       assert.deepEqual(row.checks.results, [
         { ...expected, status: "SUCCESS" },

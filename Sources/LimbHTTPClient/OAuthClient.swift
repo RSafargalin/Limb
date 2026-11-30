@@ -129,7 +129,8 @@ struct BuiltInOAuthClient: Sendable {
         flow: OAuthFlowAdmission
     ) async throws -> BuiltInOAuthGrant {
         let challenge = try context.selectedChallenge.parameters["scope"].map(OAuthScope.parse)
-        let defaultScopes = try defaultScopes(challenge: challenge, requested: requested, previous: previous)
+        let defaultScopes = try defaultScopes(context: context, challenge: challenge, requested: requested,
+                                              previous: previous)
         let discovery = OAuthDiscovery(http: http, selector: authoritySelector)
         let (authority, resourceScope) = try await discovery.discover(context, flow: flow)
         let proposedScopes = requested ?? defaultScopes ?? (settings.profile.usesLateDiscovery ? resourceScope : nil)
@@ -201,13 +202,18 @@ struct BuiltInOAuthClient: Sendable {
     }
 
     private func defaultScopes(
-        challenge: Set<String>?, requested: Set<String>?, previous: BuiltInOAuthGrant?
+        context: AuthorizationRecoveryContext, challenge: Set<String>?, requested: Set<String>?,
+        previous: BuiltInOAuthGrant?
     ) throws -> Set<String>? {
         var required = challenge ?? []
         var preferred = required
         if settings.profile == .r2026_07_28, challenge != nil, let previous {
             required.formUnion(previous.requestedScopes ?? [])
             preferred = required.union(previous.grantedScopes ?? [])
+        } else if settings.profile == .r2025_11_25, challenge != nil, let previous,
+                  context.status == 403, context.selectedChallenge.parameters["error"] == "insufficient_scope" {
+            required.formUnion(previous.grantedScopes ?? previous.requestedScopes ?? [])
+            preferred = required
         }
         if let requested {
             guard try OAuthScope.validate(requested).isSuperset(of: required) else { throw OAuthError.invalidScope }
