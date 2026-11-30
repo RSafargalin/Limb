@@ -25,6 +25,18 @@ private struct RunnerRegistration: Decodable {
     }
 }
 
+private let protectedResourceMetadataPath = "/.well-known/oauth-protected-resource/mcp"
+
+private struct RunnerResourceMetadata: Decodable {
+    let resource: String
+    let authorizationServers: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case resource
+        case authorizationServers = "authorization_servers"
+    }
+}
+
 private struct FixtureOrigin: Sendable {
     let host: String
     let port: Int
@@ -54,7 +66,7 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     let resourceOrigin: FixtureOrigin
     let issuerOrigin: FixtureOrigin
     let issuer: String
-    let registeredClient: OAuthRegistration
+    let registeredClient: OAuthRegistration?
     let callback: URL
 
     func select(
@@ -71,6 +83,7 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         guard authority == .issuer(issuer), accountKey == "conformance-local" else {
             throw AdapterFailure.unexpectedAuthority
         }
+        guard let registeredClient else { throw OAuthError.registrationUnavailable }
         return registeredClient
     }
 
@@ -83,7 +96,7 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
         switch purpose {
         case .protectedResourceMetadata:
             return resourceOrigin.matches(destination) && resourceOrigin.matches(url)
-                && destination.pathAndQuery == "/.well-known/oauth-protected-resource/mcp"
+                && destination.pathAndQuery == protectedResourceMetadataPath
         case .authorizationServerMetadata:
             return expectedAuthority == issuer && issuerOrigin.matches(destination) && issuerOrigin.matches(url)
                 && destination.pathAndQuery == "/.well-known/oauth-authorization-server"
@@ -144,8 +157,11 @@ func runOAuthConformance() async throws {
 private enum OAuthConformanceAdapter {
     static func run() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard env["MCP_CONFORMANCE_SCENARIO"] == "auth/pre-registration" else {
-            throw AdapterFailure.unsupportedScenario
+        let useMetadataDocument: Bool
+        switch env["MCP_CONFORMANCE_SCENARIO"] {
+        case "auth/pre-registration": useMetadataDocument = false
+        case "auth/basic-cimd": useMetadataDocument = true
+        default: throw AdapterFailure.unsupportedScenario
         }
         let profile: OAuthProfile
         let legacy: ProtocolVersion?
@@ -164,29 +180,55 @@ private enum OAuthConformanceAdapter {
               let endpoint = CommandLine.arguments.last,
               let url = URL(string: endpoint), url.path == "/mcp", url.query == nil,
               let resourceOrigin = FixtureOrigin(url),
-              let context = env["MCP_CONFORMANCE_CONTEXT"],
-              let fixture = try? JSONDecoder().decode(RunnerRegistration.self, from: Data(context.utf8)),
-              let issuer = URL(string: fixture.issuer), issuer.path.isEmpty, issuer.query == nil,
-              let issuerOrigin = FixtureOrigin(issuer),
               let callback = URL(string: "http://127.0.0.1:8765/callback")
         else { throw AdapterFailure.invalidRunnerInput }
 
+        let issuer: String
+        let preregistration: RunnerRegistration?
+        if useMetadataDocument {
+            issuer = try await discoverFixtureIssuer(endpoint: endpoint, url: url, resourceOrigin: resourceOrigin)
+            preregistration = nil
+        } else {
+            guard let context = env["MCP_CONFORMANCE_CONTEXT"],
+                  let fixture = try? JSONDecoder().decode(RunnerRegistration.self, from: Data(context.utf8))
+            else { throw AdapterFailure.invalidRunnerInput }
+            issuer = fixture.issuer
+            preregistration = fixture
+        }
+        guard let issuerURL = URL(string: issuer), issuerURL.path.isEmpty, issuerURL.query == nil,
+              let issuerOrigin = FixtureOrigin(issuerURL)
+        else { throw AdapterFailure.invalidRunnerInput }
+
         #if LIMB_OAUTH_CONFORMANCE
-        OAuthConformanceOrigins.install(resource: endpoint, issuer: fixture.issuer)
+        OAuthConformanceOrigins.install(resource: endpoint, issuer: issuer)
         #endif
 
-        let registration = try OAuthRegistration(
-            id: "conformance-registration", authority: .issuer(fixture.issuer),
-            clientID: fixture.clientID, authentication: .clientSecretBasic(Secret(fixture.clientSecret)),
-            redirectURI: callback.absoluteString
-        )
+        let registration: OAuthRegistration?
+        let settings: OAuthProviderSettings
+        if let fixture = preregistration {
+            registration = try OAuthRegistration(
+                id: "conformance-registration", authority: .issuer(issuer),
+                clientID: fixture.clientID, authentication: .clientSecretBasic(Secret(fixture.clientSecret)),
+                redirectURI: callback.absoluteString
+            )
+            settings = try OAuthProviderSettings(
+                endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
+                accountKey: "conformance-local", timeout: .seconds(15)
+            )
+        } else {
+            registration = nil
+            let document = try OAuthClientIDMetadataDocument(
+                clientID: "https://conformance-test.local/client-metadata.json",
+                clientName: "Limb Conformance", redirectURI: callback.absoluteString
+            )
+            settings = try OAuthProviderSettings(
+                endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
+                accountKey: "conformance-local", timeout: .seconds(15), clientMetadataDocument: document
+            )
+        }
         let host = FixtureHost(
             endpoint: endpoint, resourceOrigin: resourceOrigin, issuerOrigin: issuerOrigin,
-            issuer: fixture.issuer, registeredClient: registration, callback: callback
-        )
-        let settings = try OAuthProviderSettings(
-            endpoint: endpoint, resourceIdentifier: endpoint, profile: profile,
-            accountKey: "conformance-local", timeout: .seconds(15)
+            issuer: issuer, registeredClient: registration, callback: callback
         )
         let coordinator = try HTTPAuthorizationCoordinator.oauth(
             settings: settings, authoritySelector: host, browser: host, subjectPolicy: .acceptUnverified
@@ -201,6 +243,42 @@ private enum OAuthConformanceAdapter {
             throw error
         }
         await coordinator.close()
+    }
+
+    // The CIMD scenario supplies only the resource URL. Pin the single local issuer
+    // before constructing the fixture's origin policy. The SDK still performs discovery.
+    private static func discoverFixtureIssuer(
+        endpoint: String, url: URL, resourceOrigin: FixtureOrigin
+    ) async throws -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.percentEncodedPath == "/mcp"
+        else { throw AdapterFailure.invalidRunnerInput }
+        components.path = protectedResourceMetadataPath
+        guard let metadataURL = components.url, resourceOrigin.matches(metadataURL)
+        else { throw AdapterFailure.invalidRunnerInput }
+
+        var configuration = HTTPClient.Configuration(redirectConfiguration: .disallow)
+        if resourceOrigin.host == "localhost" {
+            configuration.dnsOverride = ["localhost": "127.0.0.1"]
+        }
+        let client = HTTPClient(configuration: configuration)
+        let issuer: String
+        do {
+            let request = HTTPClientRequest(url: metadataURL.absoluteString)
+            let response = try await client.execute(request, timeout: .seconds(5))
+            guard response.status.code == 200 else { throw AdapterFailure.invalidRunnerInput }
+            let body = try await response.body.collect(upTo: 64 * 1024)
+            let metadata = try JSONDecoder().decode(RunnerResourceMetadata.self, from: Data(body.readableBytesView))
+            guard metadata.resource.utf8.elementsEqual(endpoint.utf8),
+                  metadata.authorizationServers.count == 1, let value = metadata.authorizationServers.first
+            else { throw AdapterFailure.invalidRunnerInput }
+            issuer = value
+        } catch {
+            try? await client.shutdown()
+            throw error
+        }
+        try await client.shutdown()
+        return issuer
     }
 
     private static func connectAndCall(

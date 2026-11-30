@@ -17,6 +17,7 @@ struct OAuthAuthorityConfiguration: Sendable {
     let registration: OAuthNetworkURL?
     let clientAuthenticationMethods: Set<String>?
     let scopes: Set<String>?
+    let supportsClientIDMetadataDocument: Bool
     let requiresIssuerInCallback: Bool
 
     var candidate: OAuthAuthorityCandidate {
@@ -199,6 +200,7 @@ struct OAuthDiscovery: Sendable {
                 authority: .issuer(issuer), provenance: provenance, resourceProvenance: resourceProvenance,
                 authorization: authorization, token: token,
                 registration: registration, clientAuthenticationMethods: methods, scopes: scopes,
+                supportsClientIDMetadataDocument: object["client_id_metadata_document_supported"]?.boolValue == true,
                 requiresIssuerInCallback: advertisedIssuerParameter)
         }
         return nil
@@ -214,6 +216,7 @@ struct OAuthDiscovery: Sendable {
             authority: .legacyOrigin(origin), provenance: nil, resourceProvenance: nil,
             authorization: authorization, token: token,
             registration: registration, clientAuthenticationMethods: nil, scopes: nil,
+            supportsClientIDMetadataDocument: false,
             requiresIssuerInCallback: false)
     }
 }

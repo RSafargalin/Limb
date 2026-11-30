@@ -10,12 +10,34 @@ public struct OAuthProviderSettings: Sendable {
     public let timeout: Duration
     /// Maximum number of active, queued, and retiring flows. Valid values are 1 through 32.
     public let maxConcurrentFlows: Int
+    /// A public client metadata document hosted by the application at its client ID URL.
+    public let clientMetadataDocument: OAuthClientIDMetadataDocument?
 
     let binding: HTTPAuthorizationBinding
 
     public init(
         endpoint: String, resourceIdentifier: String, profile: OAuthProfile, accountKey: String,
         timeout: Duration = .seconds(60), maxConcurrentFlows: Int = 4
+    ) throws {
+        try self.init(
+            endpoint: endpoint, resourceIdentifier: resourceIdentifier, profile: profile, accountKey: accountKey,
+            timeout: timeout, maxConcurrentFlows: maxConcurrentFlows, clientMetadataDocument: nil)
+    }
+
+    public init(
+        endpoint: String, resourceIdentifier: String, profile: OAuthProfile, accountKey: String,
+        timeout: Duration = .seconds(60), maxConcurrentFlows: Int = 4,
+        clientMetadataDocument: OAuthClientIDMetadataDocument
+    ) throws {
+        try self.init(
+            endpoint: endpoint, resourceIdentifier: resourceIdentifier, profile: profile, accountKey: accountKey,
+            timeout: timeout, maxConcurrentFlows: maxConcurrentFlows,
+            clientMetadataDocument: Optional(clientMetadataDocument))
+    }
+
+    private init(
+        endpoint: String, resourceIdentifier: String, profile: OAuthProfile, accountKey: String,
+        timeout: Duration, maxConcurrentFlows: Int, clientMetadataDocument: OAuthClientIDMetadataDocument?
     ) throws {
         let binding = try HTTPAuthorizationBinding(endpoint: endpoint, resourceIdentifier: resourceIdentifier, profile: profile)
         guard OAuthLimits.validIdentifier(accountKey), timeout > .zero, timeout <= .seconds(Int32.max),
@@ -27,6 +49,7 @@ public struct OAuthProviderSettings: Sendable {
         self.accountKey = accountKey
         self.timeout = timeout
         self.maxConcurrentFlows = maxConcurrentFlows
+        self.clientMetadataDocument = clientMetadataDocument
     }
 }
 
@@ -88,7 +111,7 @@ public enum OAuthClientAuthentication: Sendable {
     }
 }
 
-/// A pre-registered client bound to one verified issuer or explicitly trusted legacy origin.
+/// Client registration bound to one verified issuer or explicitly trusted legacy origin.
 public struct OAuthRegistration: Sendable {
     public let id: String
     public let authority: OAuthAuthority
@@ -160,6 +183,8 @@ public protocol OAuthAuthoritySelector: Sendable {
         deadline: ContinuousClock.Instant
     ) async throws -> OAuthAuthority
 
+    /// Returns a pre-registered client. Throw `OAuthError.registrationUnavailable` when the host
+    /// has no pre-registration for the selected authority and account.
     func registration(
         for authority: OAuthAuthority, accountKey: String, deadline: ContinuousClock.Instant
     ) async throws -> OAuthRegistration

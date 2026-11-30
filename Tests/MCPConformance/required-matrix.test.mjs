@@ -13,7 +13,7 @@ const codecs = ["default", "FoundationJSON"];
 const roles = ["server", "client"];
 const inventory = {
   server: ["tools-list", "dns-rebinding-protection"],
-  client: ["tools_call", "auth/pre-registration"],
+  client: ["tools_call", "auth/pre-registration", "auth/basic-cimd"],
 };
 const expected = { id: "test", name: "expected success" };
 const commit = "ab".repeat(20);
@@ -165,10 +165,11 @@ const [url] = process.argv.slice(2);
 assert.equal(process.argv.length, 3);
 const scenario = process.env.MCP_CONFORMANCE_SCENARIO;
 assert.equal(url, "http://127.0.0.1:9/mcp");
-assert.equal(scenario === "auth/pre-registration" ? "oauth" : "ordinary", profile);
+const oauth = ["auth/pre-registration", "auth/basic-cimd"].includes(scenario);
+assert.equal(oauth ? "oauth" : "ordinary", profile);
 const revision = process.env.MCP_CONFORMANCE_PROTOCOL_VERSION;
 assert.ok(revision === "2025-11-25" || revision === "2026-07-28");
-const legacyFailureMode = mode === "failures" && revision === "2025-11-25";
+const legacyFailureMode = mode === "failures" && revision === "2025-11-25" && scenario !== "auth/basic-cimd";
 if (!legacyFailureMode || profile !== "oauth") {
   console.log(JSON.stringify({
     kind: "limb-client-negotiation", scenario, requestedProtocolVersion: revision,
@@ -260,8 +261,9 @@ async function session(t, mode = "valid") {
   t.after(() => rm(root, { recursive: true, force: true }));
   const calls = join(root, "calls");
   const lifecycle = join(root, "lifecycle");
+  const frozenCount = inventory.server.length + inventory.client.length;
   const frozen = Object.fromEntries(versions.map((revision) => [revision, [
-    "Required for " + revision + " (" + (mode === "bad-count" ? 5 : 4)
+    "Required for " + revision + " (" + (mode === "bad-count" ? frozenCount + 1 : frozenCount)
       + " scenarios, frozen; run at the " + revision + " wire):",
     "",
     "Server scenarios (test against a server):",
@@ -358,7 +360,8 @@ test("runs both frozen role inventories with both codecs and qualifies only pres
       assert.equal(row.wireRevision, dns ? null : revision);
       if (dns) assert.ok(row.wireReason);
       else assert.ok(row.wireSource);
-      assert.equal(row.fixture, [role, codec, scenario === "auth/pre-registration" ? "oauth" : "ordinary"].join("-"));
+      const oauth = ["auth/pre-registration", "auth/basic-cimd"].includes(scenario);
+      assert.equal(row.fixture, [role, codec, oauth ? "oauth" : "ordinary"].join("-"));
       assert.deepEqual(row.checks.results, [
         { ...expected, status: "SUCCESS" },
         { id: "trace", name: "diagnostics", status: "INFO" },
@@ -369,7 +372,7 @@ test("runs both frozen role inventories with both codecs and qualifies only pres
   const processes = await s.logged(s.lifecycle);
   const started = processes.filter(({ event }) => event === "started");
   const stopped = processes.filter(({ event }) => event === "stopped");
-  assert.equal(started.length, count / 2);
+  assert.equal(started.length, versions.length * codecs.length * inventory.server.length);
   assert.deepEqual(started.map(({ pid }) => pid).sort(), stopped.map(({ pid }) => pid).sort());
   const rawReport = await readFile(join(s.output, "report.json"));
   await s.run(2);

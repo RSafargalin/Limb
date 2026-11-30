@@ -223,6 +223,15 @@ struct BuiltInOAuthClient: Sendable {
                 for: authority.authority, accountKey: settings.accountKey, deadline: flow.deadline)
         } catch is CancellationError {
             throw CancellationError()
+        } catch OAuthError.registrationUnavailable {
+            guard settings.profile == .r2025_11_25 || settings.profile == .r2026_07_28,
+                  case .issuer = authority.authority, authority.supportsClientIDMetadataDocument,
+                  let document = settings.clientMetadataDocument
+            else { throw OAuthError.registrationUnavailable }
+            try OAuthTime.check(flow.deadline)
+            registration = try OAuthRegistration(
+                id: document.clientID, authority: authority.authority, clientID: document.clientID,
+                authentication: .none, redirectURI: document.redirectURI)
         } catch {
             throw OAuthError.registrationUnavailable
         }
