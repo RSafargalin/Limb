@@ -27,6 +27,12 @@ const oauthScenarios = [
   "auth/metadata-var2",
   "auth/metadata-var3",
 ];
+const modernOAuthScenarios = [
+  "auth/offline-access-scope",
+  "auth/offline-access-not-supported",
+  "auth/iss-supported",
+  "auth/iss-not-advertised",
+];
 const inventory = {
   server: ["tools-list", "dns-rebinding-protection"],
   client: ["tools_call", ...oauthScenarios, "auth/metadata-issuer-mismatch"],
@@ -62,7 +68,7 @@ const revision = get("--spec-version");
 const scenario = get("--scenario");
 const output = join(get("--output-dir"), scenario + "-stub");
 assert.ok(config.versions.includes(revision));
-assert.ok(config.inventory[role].includes(scenario));
+assert.ok(config.inventory[revision][role].includes(scenario));
 assert.equal(get("--timeout"), config.mode === "watchdog" ? "1000" : "2000");
 assert.ok(!args.includes("--allow-unsupported-revision"));
 assert.ok(!args.includes("--baseline"));
@@ -181,7 +187,7 @@ const [url] = process.argv.slice(2);
 assert.equal(process.argv.length, 3);
 const scenario = process.env.MCP_CONFORMANCE_SCENARIO;
 assert.equal(url, "http://127.0.0.1:9/mcp");
-const oauth = ${JSON.stringify(oauthScenarios)}.includes(scenario);
+const oauth = ${JSON.stringify([...oauthScenarios, ...modernOAuthScenarios])}.includes(scenario);
 assert.equal(oauth ? "oauth" : "ordinary", profile);
 const revision = process.env.MCP_CONFORMANCE_PROTOCOL_VERSION;
 assert.ok(revision === "2025-11-25" || revision === "2026-07-28");
@@ -273,30 +279,36 @@ process.stdin.on("end", () => {
 process.stdin.resume();
 `;
 
-async function session(t, mode = "valid") {
+async function session(t, mode = "valid", modernOAuth = false) {
   const root = await mkdtemp(join(tmpdir(), "limb matrix 'studio'-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const calls = join(root, "calls");
   const lifecycle = join(root, "lifecycle");
-  const frozenCount = inventory.server.length + inventory.client.length;
-  const frozen = Object.fromEntries(versions.map((revision) => [revision, [
-    "Required for " + revision + " (" + (mode === "bad-count" ? frozenCount + 1 : frozenCount)
-      + " scenarios, frozen; run at the " + revision + " wire):",
-    "",
-    "Server scenarios (test against a server):",
-    ...inventory.server.map((scenario) => "  - " + scenario),
-    "",
-    "Client scenarios (test against a client):",
-    ...inventory.client.map((scenario) => "  - " + scenario),
-    "",
-    ...(mode === "missing-inventory-marker" ? [] : [
-      "Run and reported, but never scored:",
-      "  extension (1):",
-      "    - outside-matrix [client]",
-    ]),
-    "",
-  ].join("\n")]));
-  const config = { mode, calls, inventory, versions, expected, frozen };
+  const inventories = Object.fromEntries(versions.map((revision) => [revision, {
+    ...inventory,
+    client: modernOAuth && revision === versions[1] ? [...inventory.client, ...modernOAuthScenarios] : inventory.client,
+  }]));
+  const frozen = Object.fromEntries(versions.map((revision) => {
+    const { server, client } = inventories[revision];
+    const count = server.length + client.length + Number(mode === "bad-count");
+    return [revision, [
+      "Required for " + revision + " (" + count + " scenarios, frozen; run at the " + revision + " wire):",
+      "",
+      "Server scenarios (test against a server):",
+      ...server.map((scenario) => "  - " + scenario),
+      "",
+      "Client scenarios (test against a client):",
+      ...client.map((scenario) => "  - " + scenario),
+      "",
+      ...(mode === "missing-inventory-marker" ? [] : [
+        "Run and reported, but never scored:",
+        "  extension (1):",
+        "    - outside-matrix [client]",
+      ]),
+      "",
+    ].join("\n")];
+  }));
+  const config = { mode, calls, inventory: inventories, versions, expected, frozen };
   const archive = async (path, source, options) => {
     await writeFile(join(root, path), source, options);
     return { path, sha256: digest(source) };
@@ -326,7 +338,7 @@ async function session(t, mode = "valid") {
     }
   }
   const identities = versions.flatMap((revision) => roles.flatMap((role) =>
-    inventory[role].map((scenario) => ({ revision, role, scenario }))));
+    inventories[revision][role].map((scenario) => ({ revision, role, scenario }))));
   const receipt = {
     commit,
     environment: { os: process.platform, osVersion: "local", arch: process.arch, swift: "6.3", node: process.version },
@@ -578,5 +590,24 @@ test("does not mistake a split CRLF before EOF for a complete SSE frame", async 
     assert.equal(row.wireRevision, null);
     assert.equal(row.exitCode, 0);
     assert.equal(row.status, "unverified");
+  }
+});
+
+test("routes the four modern-only positive OAuth scenarios to the OAuth client for both codecs", async (t) => {
+  const s = await session(t, "valid", true);
+  await s.run(0);
+  const report = await readJSON(join(s.output, "report.json"));
+  const rows = report.matrix.filter(({ scenario }) => modernOAuthScenarios.includes(scenario));
+  assert.equal(rows.length, modernOAuthScenarios.length * codecs.length);
+  for (const scenario of modernOAuthScenarios) {
+    for (const codec of codecs) {
+      const row = rows.find((entry) => entry.codec === codec && entry.scenario === scenario);
+      assert.ok(row);
+      assert.equal(row.revision, versions[1]);
+      assert.equal(row.role, "client");
+      assert.equal(row.fixture, ["client", codec, "oauth"].join("-"));
+      assert.equal(row.wireRevision, versions[1]);
+      assert.equal(row.status, "passed");
+    }
   }
 });

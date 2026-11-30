@@ -32,6 +32,17 @@ private enum FixtureAuthenticationMethod: String {
     case publicClient = "none"
 }
 
+private enum ModernPositiveScenario: String {
+    case offlineAccess = "auth/offline-access-scope"
+    case withoutOfflineAccess = "auth/offline-access-not-supported"
+    case issuerSupported = "auth/iss-supported"
+    case issuerNotAdvertised = "auth/iss-not-advertised"
+
+    var scopes: Set<String>? {
+        self == .offlineAccess ? ["mcp:basic", "offline_access"] : nil
+    }
+}
+
 private actor FixtureDynamicRegistration {
     private struct Response: Decodable {
         let clientID: String
@@ -60,11 +71,17 @@ private actor FixtureDynamicRegistration {
 
     private let method: FixtureAuthenticationMethod
     private let acceptsGenericPublicResponse: Bool
+    private let requestsRefreshToken: Bool
     private var endpoint: URL?
 
-    init(method: FixtureAuthenticationMethod, acceptsGenericPublicResponse: Bool = false) {
+    init(
+        method: FixtureAuthenticationMethod,
+        acceptsGenericPublicResponse: Bool = false,
+        requestsRefreshToken: Bool = false
+    ) {
         self.method = method
         self.acceptsGenericPublicResponse = acceptsGenericPublicResponse
+        self.requestsRefreshToken = requestsRefreshToken
     }
 
     func select(
@@ -88,12 +105,15 @@ private actor FixtureDynamicRegistration {
         var request = HTTPClientRequest(url: endpoint.absoluteString)
         request.method = .POST
         request.headers.add(name: "Content-Type", value: "application/json")
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "client_name": "Limb Conformance",
             "redirect_uris": [callback.absoluteString],
             "application_type": "native",
             "token_endpoint_auth_method": method.rawValue,
         ]
+        if requestsRefreshToken {
+            body["grant_types"] = ["authorization_code", "refresh_token"]
+        }
         let encoded = try JSONSerialization.data(withJSONObject: body)
         request.body = .bytes(ByteBuffer(bytes: encoded))
 
@@ -254,6 +274,7 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
     let endpoint: String
     let resource: String
     let discovery: FixtureDiscovery
+    let modernPositive: ModernPositiveScenario?
     let resourceOrigin: FixtureOrigin
     let issuerOrigin: FixtureOrigin
     let issuer: String
@@ -275,7 +296,8 @@ private struct FixtureHost: OAuthAuthoritySelector, OAuthBrowser {
             }
             try await dynamicRegistration.select(
                 candidate, origin: issuerOrigin,
-                expectedPath: discovery == .standard ? nil : discovery.routePrefix + "/register"
+                expectedPath: discovery == .standard && modernPositive == nil
+                    ? nil : discovery.routePrefix + "/register"
             )
         }
         return .issuer(issuer)
@@ -375,10 +397,20 @@ private enum OAuthConformanceAdapter {
         let env = ProcessInfo.processInfo.environment
         guard let scenario = env["MCP_CONFORMANCE_SCENARIO"] else { throw AdapterFailure.unsupportedScenario }
         let discovery = FixtureDiscovery(rawValue: scenario) ?? .standard
+        let modernPositive = ModernPositiveScenario(rawValue: scenario)
         let dynamicRegistration: FixtureDynamicRegistration?
         let usesPublicRegistration: Bool
         let scopeObservations: FixtureScopeObservations?
         switch scenario {
+        case ModernPositiveScenario.offlineAccess.rawValue:
+            dynamicRegistration = FixtureDynamicRegistration(method: .publicClient, requestsRefreshToken: true)
+            usesPublicRegistration = false
+            scopeObservations = nil
+        case ModernPositiveScenario.withoutOfflineAccess.rawValue, ModernPositiveScenario.issuerSupported.rawValue,
+             ModernPositiveScenario.issuerNotAdvertised.rawValue:
+            dynamicRegistration = FixtureDynamicRegistration(method: .publicClient, acceptsGenericPublicResponse: true)
+            usesPublicRegistration = false
+            scopeObservations = nil
         case "auth/pre-registration", "auth/basic-cimd":
             dynamicRegistration = nil
             usesPublicRegistration = false
@@ -414,7 +446,7 @@ private enum OAuthConformanceAdapter {
         let profile: OAuthProfile
         let legacy: ProtocolVersion?
         switch env["MCP_CONFORMANCE_PROTOCOL_VERSION"] {
-        case "2025-11-25":
+        case "2025-11-25" where modernPositive == nil:
             profile = .r2025_11_25
             legacy = .v2025_11_25
         case "2026-07-28":
@@ -496,7 +528,8 @@ private enum OAuthConformanceAdapter {
             )
         }
         let host = FixtureHost(
-            endpoint: endpoint, resource: resource, discovery: discovery, resourceOrigin: resourceOrigin, issuerOrigin: issuerOrigin,
+            endpoint: endpoint, resource: resource, discovery: discovery, modernPositive: modernPositive,
+            resourceOrigin: resourceOrigin, issuerOrigin: issuerOrigin,
             issuer: issuer, registeredClient: registration, dynamicRegistration: dynamicRegistration,
             callback: callback, scopeObservations: scopeObservations
         )
@@ -513,7 +546,9 @@ private enum OAuthConformanceAdapter {
                     expectedRevision: env["MCP_CONFORMANCE_PROTOCOL_VERSION"] ?? "", observations: scopeObservations
                 )
             } else {
-                try await connectAndCall(url, options: options, coordinator: coordinator)
+                try await connectAndCall(
+                    url, options: options, coordinator: coordinator, scopes: modernPositive?.scopes
+                )
             }
         } catch {
             await coordinator.close()
@@ -673,7 +708,7 @@ private enum OAuthConformanceAdapter {
     }
 
     private static func connectAndCall(
-        _ url: URL, options: HTTPClientOptions, coordinator: HTTPAuthorizationCoordinator
+        _ url: URL, options: HTTPClientOptions, coordinator: HTTPAuthorizationCoordinator, scopes: Set<String>?
     ) async throws {
         let failure: HTTPAuthorizationFailure
         do {
@@ -689,7 +724,7 @@ private enum OAuthConformanceAdapter {
         }
         do {
             _ = try await coordinator.authorize(
-                failure, selector: nil, action: .authorize(scopes: nil), deadline: .now + .seconds(15)
+                failure, selector: nil, action: .authorize(scopes: scopes), deadline: .now + .seconds(15)
             )
         } catch {
             throw AdapterFailure.authorizationFailure

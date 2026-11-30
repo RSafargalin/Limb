@@ -51,7 +51,7 @@ function responseMessages(body) {
   });
 }
 
-export function verifyChecks(checks, scenario, version) {
+export function verifyChecks(checks, scenario, version, profile) {
   assert.ok(Array.isArray(checks) && checks.length > 0, 'missing conformance checks');
   let cursor = -1;
   function next(description, matches) {
@@ -119,6 +119,7 @@ export function verifyChecks(checks, scenario, version) {
     isRequest(check, 'outgoing-auth-response', 'GET', asPath) &&
     check.details.statusCode === 200).body;
   assert.deepEqual(resourceMetadata.authorization_servers, [serverMetadata?.issuer]);
+  profile?.metadata({ prmURL, serverMetadata, next, success });
   const authorize = new URL(serverMetadata.authorization_endpoint);
   const tokenEndpoint = new URL(serverMetadata.token_endpoint);
   assert.equal(authorize.origin, serverMetadata.issuer);
@@ -128,9 +129,10 @@ export function verifyChecks(checks, scenario, version) {
     isRequest(check, 'incoming-auth-request', 'GET', authorize.pathname);
   const authorization = next('initial authorization request', isAuthorization).query;
   assert.equal(checks.findIndex(isAuthorization), cursor, 'authorization request preceded discovery');
-  verifyScope(authorization, scenario);
+  if (profile) profile.authorization(authorization);
+  else verifyScope(authorization, scenario);
   assert.deepEqual(success('authorization-request').query, authorization);
-  success(scenario);
+  if (!profile) success(scenario);
   assert.equal(authorization.response_type, 'code');
   assert.match(authorization.client_id, /\S/);
   assert.match(authorization.state, /\S/);
@@ -146,12 +148,14 @@ export function verifyChecks(checks, scenario, version) {
   assert.equal(callback.origin, redirectURI.origin);
   assert.equal(callback.pathname, redirectURI.pathname);
   assert.equal(callback.searchParams.get('state'), authorization.state);
+  profile?.callback(callback, redirectURI, serverMetadata);
   const code = callback.searchParams.get('code');
   assert.ok(code, 'authorization callback omitted code');
 
   const token = next('authorization code exchange', (check) =>
     isRequest(check, 'incoming-auth-request', 'POST', tokenEndpoint.pathname)).body;
   assert.equal(token?.grant_type, 'authorization_code');
+  profile?.token(token, authorization);
   assert.equal(token.code, code);
   assert.equal(token.redirect_uri, authorization.redirect_uri);
   assert.equal(token.resource, authorization.resource);
@@ -163,6 +167,7 @@ export function verifyChecks(checks, scenario, version) {
     isRequest(check, 'outgoing-auth-response', 'POST', tokenEndpoint.pathname) &&
     check.details.statusCode === 200 && check.details.body?.token_type === 'Bearer').body;
   assert.match(tokenResponse.access_token, /\S/);
+  profile?.complete(checks, tokenResponse);
 
   function authenticatedMCP(method, verifyRequest, hasResult) {
     const request = incomingMCP(method);
@@ -174,7 +179,7 @@ export function verifyChecks(checks, scenario, version) {
     assert.equal(verdict.status, 'SUCCESS');
     assert.equal(verdict.details?.token, `${tokenResponse.access_token.slice(0, 15)}...`);
     assert.ok(Array.isArray(verdict.details.scopes), `missing Bearer scopes for ${method}`);
-    assert.deepEqual([...verdict.details.scopes].sort(), expectedScopes(scenario));
+    assert.deepEqual([...verdict.details.scopes].sort(), profile?.bearerScopes ?? expectedScopes(scenario));
     const response = checks[cursor + 2];
     assert.ok(response && isRequest(response, 'outgoing-response', 'POST', '/mcp') &&
       response.details.mcpMethod === method && response.details.statusCode === 200 &&
@@ -202,14 +207,16 @@ export function verifyChecks(checks, scenario, version) {
   }
 }
 
-function run() {
+export function runStockChecks({ label: suite, versions, scenarios, verify, runnerDigest }) {
   const [runner, defaultClient, foundationClient, ...extraArgs] = process.argv.slice(2);
   assert.ok(runner && defaultClient && foundationClient && extraArgs.length === 0,
-    'usage: auth-initial-scopes.mjs <stock runner entrypoint> <default client> <FoundationJSON client>');
+    `usage: ${suite}.mjs <stock runner entrypoint> <default client> <FoundationJSON client>`);
   const runnerPath = resolve(runner);
+  if (runnerDigest) assert.equal(createHash('sha256').update(readFileSync(runnerPath)).digest('hex'), runnerDigest);
   const clients = [['default', resolve(defaultClient)], ['FoundationJSON', resolve(foundationClient)]];
   for (const [, client] of clients) accessSync(client, constants.X_OK);
-  const output = mkdtempSync(join(tmpdir(), 'limb-auth-initial-scopes-'));
+  const output = process.env.LIMB_CONFORMANCE_TEST_OUTPUT ?? mkdtempSync(join(tmpdir(), `limb-${suite}-`));
+  mkdirSync(output, { recursive: true });
   console.log(`Stock runner reports: ${output}`);
   const versionResult = spawnSync(process.execPath, [runnerPath, '--version'], { encoding: 'utf8', timeout: 15_000 });
   writeFileSync(join(output, 'version.stdout'), versionResult.stdout ?? '');
@@ -240,7 +247,7 @@ function run() {
           const reportDirectory = join(cell, 'reports', 'auth');
           const reports = readdirSync(reportDirectory).filter((name) => name.startsWith(`${scenario}-`));
           assert.equal(reports.length, 1, 'expected one fresh stock runner report');
-          verifyChecks(JSON.parse(readFileSync(join(reportDirectory, reports[0], 'checks.json'), 'utf8')), scenario, version);
+          verify(JSON.parse(readFileSync(join(reportDirectory, reports[0], 'checks.json'), 'utf8')), scenario, version);
           assert.equal(result.status, 0, `stock runner exited with status ${result.status}`);
           assert.match(result.stderr, /OVERALL: PASSED/, 'stock runner did not report a pass');
           console.log(`PASS ${label}`);
@@ -253,4 +260,6 @@ function run() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) run();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runStockChecks({ label: 'auth-initial-scopes', versions, scenarios, verify: verifyChecks });
+}

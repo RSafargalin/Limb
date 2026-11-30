@@ -31,6 +31,12 @@ const oauthScenarios = new Set([
   'auth/scope-from-scopes-supported',
   'auth/scope-omitted-when-undefined',
 ]);
+const modernOAuthScenarios = new Set([
+  'auth/offline-access-scope',
+  'auth/offline-access-not-supported',
+  'auth/iss-supported',
+  'auth/iss-not-advertised',
+]);
 const dnsScenario = 'dns-rebinding-protection';
 const node = process.execPath;
 const reporter = fileURLToPath(new URL('./release-report.mjs', import.meta.url));
@@ -324,7 +330,9 @@ async function prepare(receiptPath, output) {
   const matrix = inventory.flatMap((scenario) => codecs.map((codec) => {
     const { role } = scenario;
     const key = scopeKey(scenario);
-    const profile = !diagnostic && role === 'client' && oauthScenarios.has(scenario.scenario) ? 'oauth' : 'ordinary';
+    const oauth = oauthScenarios.has(scenario.scenario)
+      || (scenario.revision === '2026-07-28' && modernOAuthScenarios.has(scenario.scenario));
+    const profile = !diagnostic && role === 'client' && oauth ? 'oauth' : 'ordinary';
     const fixture = profiles.get(profileKey({ role, codec, profile }));
     assert.ok(fixture, `Missing ${profile} fixture for ${role}/${codec}`);
     const wireRequired = !(role === 'server' && scenario.scenario === dnsScenario);
