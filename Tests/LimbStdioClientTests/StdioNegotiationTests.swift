@@ -12,6 +12,19 @@ private let fixtureCapabilities: JSONObject = [
 
 @Suite(.timeLimit(.minutes(1)))
 struct StdioNegotiationTests {
+    @Test func stdioOptionsDefaultToLimb010ClientIdentity() {
+        let options = StdioClientOptions()
+        #expect(options.clientInfo.name == "Limb")
+        #expect(options.clientInfo.version == "0.1.0")
+    }
+
+    @Test func stdioOptionsPreserveExplicitClientIdentity() {
+        let clientInfo = Implementation(name: "custom-stdio-client", version: "2.3.4-rc.1")
+        let options = StdioClientOptions(clientInfo: clientInfo)
+        #expect(options.clientInfo.name == clientInfo.name)
+        #expect(options.clientInfo.version == clientInfo.version)
+    }
+
     @Test func modernDiscoveryExposesServerDetailsAndKeepsTheConnection() async throws {
         let fixture = try NegotiationFixture(script: #"""
             receive
