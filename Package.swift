@@ -29,7 +29,7 @@ let logVersions: Range<Version> = "1.16.2"..<"2.0.0"
 let package = Package(
     name: "Limb",
     platforms: [
-        .macOS(.v15), .iOS("26.0"), .tvOS("26.0"), .watchOS("26.0"), .visionOS("26.0"),
+        .macOS(.v15), .iOS(.v18), .tvOS(.v18), .watchOS(.v11), .visionOS(.v2),
     ],
     products: [
         .library(name: "Limb", targets: ["Limb"]),

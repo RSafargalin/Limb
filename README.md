@@ -5,169 +5,142 @@
 
 **English** · [Русский](README.ru.md)
 
-Limb is a Swift package for building [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) servers and clients. Both roles support stdio and Streamable HTTP. The stdio client is available on macOS.
+[![Release](https://img.shields.io/github/v/release/RSafargalin/Limb)](https://github.com/RSafargalin/Limb/releases)
+[![Swift versions](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2FRSafargalin%2FLimb%2Fbadge%3Ftype%3Dswift-versions)](https://swiftpackageindex.com/RSafargalin/Limb)
+[![Platforms](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2FRSafargalin%2FLimb%2Fbadge%3Ftype%3Dplatforms)](https://swiftpackageindex.com/RSafargalin/Limb)
 
-## Features
+**Limb is a Swift SDK for building MCP servers and clients.**
 
-- Register tools, resources, URI templates, and prompts.
-- Define tools with `@Tool` or manually with `ToolDefinition`.
-- Generate JSON Schema from Swift types with `@Schema` and validate arguments before invoking handlers.
-- Call tools, read resources, fetch prompts, and request completions from a Swift client.
-- Use subscriptions, notifications, progress, and cancellation where supported by the negotiated MCP revision.
-- Exercise your server in memory with `LimbTesting`.
+[Quick start](docs/quick-start.md) · [Documentation](docs/README.md) · [Roadmap](#roadmap)
 
-| Transport | MCP revisions |
+## Why Limb?
+
+Limb is a high-level, declarative Swift framework for MCP.
+
+| Capability | Limb 0.1.1 | Official Swift SDK 0.12.1 |
+| --- | --- | --- |
+| **Tools** | `@Tool` and `@Schema` generate JSON Schema, and Limb validates arguments against it. You can also write the schema yourself. | You write the JSON Schema and validate arguments in your code. |
+| **stdio** | MCP server and client. On macOS, the client starts the MCP server when it connects and stops the server when you close the client. | MCP server and client. Your app starts and stops the MCP server. |
+| **Streamable HTTP** | MCP server and client. You can run the server locally without a separate web server. | MCP server and client. You can integrate the server into a web app. |
+| **Authorization** | Built-in OAuth for the client. Your app decides when to obtain a token and retry a request. The server supports token validation and access rules for MCP operations. | Built-in OAuth for the client. Once configured, the SDK obtains tokens and retries requests automatically. The server supports token validation. |
+| **Testing** | In-memory server tests with a ready-to-use `TestClient` in the `LimbTesting` module. | In-memory server tests with the standard client and `InMemoryTransport`. |
+| **Modularity** | `Limb` is the core module. The HTTP client (`LimbHTTPClient`), HTTP server (`LimbHTTPServer`), and testing tools (`LimbTesting`) are available as separate modules. | The client, server, and transports are available in one module, `MCP`. |
+
+[Tool macros](docs/server.md#tools-with-the-macro) · [Schema macros](docs/schema-and-testing.md#swift-types-with-schema) · [Testing](docs/schema-and-testing.md#limbtesting) · [OAuth in Limb](docs/authorization.md#built-in-oauth-adapters)
+
+[Transports in Limb](docs/transports.md) · [Transports in Swift SDK 0.12.1](https://github.com/modelcontextprotocol/swift-sdk/blob/0.12.1/README.md#transports)
+
+<details>
+<summary>The same tool in both SDKs</summary>
+
+The `greet` tool takes `{"person": {"name": "Ada"}}` and returns `Hello, Ada!`.
+
+**Limb**
+
+```swift
+import Limb
+
+@Schema
+struct Person {
+    let name: String
+}
+
+/// Greets a person.
+@Tool("greet")
+struct Greet {
+    func call(person: Person) -> String {
+        "Hello, \(person.name)!"
+    }
+}
+
+func makeServer() throws -> Server {
+    try Server(name: "greeter", version: "1.0.0") {
+        Greet()
+    }
+}
+```
+
+**Official Swift SDK 0.12.1**
+
+```swift
+import MCP
+
+func makeServer() async -> Server {
+    let server = Server(
+        name: "greeter", version: "1.0.0",
+        capabilities: .init(tools: .init())
+    )
+
+    await server.withMethodHandler(ListTools.self) { _ in
+        .init(tools: [
+            Tool(
+                name: "greet",
+                description: "Greets a person.",
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "person": [
+                            "type": "object",
+                            "properties": ["name": ["type": "string"]],
+                            "required": ["name"],
+                        ],
+                    ],
+                    "required": ["person"],
+                ]
+            ),
+        ])
+    }
+
+    await server.withMethodHandler(CallTool.self) { params in
+        guard params.name == "greet" else {
+            throw MCPError.invalidParams("Unknown tool: \(params.name)")
+        }
+        guard let name = params.arguments?["person"]?.objectValue?["name"]?.stringValue else {
+            throw MCPError.invalidParams("Expected person.name to be a string")
+        }
+
+        return .init(content: [.text(text: "Hello, \(name)!", annotations: nil, _meta: nil)], isError: false)
+    }
+
+    return server
+}
+```
+
+</details>
+
+## SDK requirements
+
+- Swift 6.2 or later.
+- macOS 15+, iOS 18+, iPadOS 18+, tvOS 18+, or visionOS 2+.
+- The stdio client is available on macOS.
+
+The watchOS 11+ build target covers JSON and in-memory MCP. Apple Watch networking limits prevent full HTTP transport support. [Apple's watchOS networking guidance](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
+
+## MCP support
+
+- **Modern** — `2026-07-28`.
+- **Legacy** — `2025-11-25`, `2025-06-18`, and `2025-03-26`.
+
+Both the server and client support all four revisions over stdio and Streamable HTTP. [Features by revision](docs/transports.md#mcp-revisions)
+
+### MCP Conformance
+
+We tested the Limb `0.1.0` server and client over Streamable HTTP with MCP revisions `2026-07-28` and `2025-11-25`. The scenarios covered tool calls, resources, prompts, SSE, and authorization.
+
+All **234 required scenario runs** were verified across both JSON codecs. The MCP Conformance report was sufficient for 198 runs. The other 36 needed additional checks. A second run produced the same result. [MCP Conformance test suite](https://github.com/modelcontextprotocol/conformance)
+
+## Roadmap
+
+| Version | Planned changes |
 | --- | --- |
-| stdio | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
-| Streamable HTTP | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` |
+| **0.2.0** | Improve request cancellation and connection recovery. Make release checks reproducible. |
+| **0.3.0** | An HTTP adapter for Swift web services and an example of serving MCP over HTTPS. |
+| **0.4.0** | Custom client transports and direct connections between the client and server in the same process. |
 
-The user guide includes examples for each feature and the configuration reference. [Limb 0.1.1 documentation](docs/README.md)
+[Release tasks in GitHub Projects](https://github.com/users/RSafargalin/projects/1)
 
-- [Server and catalog](docs/server.md) · [Client operations and input](docs/client.md)
-- [Transports and SSE](docs/transports.md) · [OAuth and server authorization](docs/authorization.md)
-- [Schemas and testing](docs/schema-and-testing.md) · [Option defaults](docs/configuration.md)
+## Documentation
 
-## Requirements
+[Limb user guide](docs/README.md) · [MCP revisions](docs/transports.md#mcp-revisions) · [Configuration reference](docs/configuration.md)
 
-The examples below target macOS 15 or later and require Swift 6.2 or later to build.
-
-## Installation
-
-Add Limb as a package dependency and include the `Limb` product in your target. The `EchoServer` example uses this `Package.swift`.
-
-```swift
-// swift-tools-version: 6.2
-import PackageDescription
-
-let package = Package(
-    name: "EchoServer",
-    platforms: [.macOS(.v15)],
-    dependencies: [
-        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.1.1"),
-    ],
-    targets: [
-        .executableTarget(
-            name: "EchoServer",
-            dependencies: [.product(name: "Limb", package: "Limb")]
-        ),
-    ]
-)
-```
-
-## stdio example
-
-In the directory containing `Package.swift`, create `Sources/EchoServer/EchoServer.swift`.
-
-```swift
-import Limb
-
-/// Returns the supplied text.
-@Tool(readOnly: true)
-struct Echo {
-    func call(text: String) -> String {
-        text
-    }
-}
-
-@main
-struct EchoServer {
-    static func main() async throws {
-        let server = try Server(name: "echo-server", version: "1.0.0") {
-            Echo()
-        }
-        await server.run()
-    }
-}
-```
-
-From the package directory, run `swift build`. Run `swift build --show-bin-path` to find the directory containing the `EchoServer` executable.
-
-If your MCP client uses an `mcpServers` configuration, add the following entry with the absolute path to the executable.
-
-```json
-{
-  "mcpServers": {
-    "echo": {
-      "command": "/absolute/path/to/EchoServer"
-    }
-  }
-}
-```
-
-After connecting, call the `echo` tool with `{"text":"Hello"}`. It returns the supplied text.
-
-A Swift client on macOS can launch the same server using its absolute path. Call this function from a separate target that depends on `Limb`.
-
-```swift
-import Limb
-
-func runEcho(executable: String) async throws {
-    let client = try await Client.connect(stdio: StdioServer(executable: executable))
-    do {
-        let result = try await client.callTool("echo", arguments: ["text": "Hello"])
-        print(result.value.content)
-    } catch {
-        await client.close()
-        throw error
-    }
-    await client.close()
-}
-```
-
-## Streamable HTTP
-
-Add `LimbHTTPClient` or `LimbHTTPServer` to the target that uses Streamable HTTP.
-
-From the Limb repository, run the included HTTP server example.
-
-```sh
-swift run LimbHTTPServerExample
-```
-
-The server listens on `127.0.0.1`, selects an available port, and prints a URL like `http://127.0.0.1:<port>/mcp`. Close standard input with Ctrl-D to stop the server. [HTTP server example source](Examples/LimbHTTPServerExample/main.swift)
-
-In your client executable target, depend on `.product(name: "Limb", package: "Limb")` and `.product(name: "LimbHTTPClient", package: "Limb")`. Pass the URL printed by the server as the first argument to the executable.
-
-```swift
-import Foundation
-import Limb
-import LimbHTTPClient
-
-@main
-struct EchoClient {
-    static func main() async throws {
-        guard CommandLine.arguments.count == 2,
-              let url = URL(string: CommandLine.arguments[1]) else {
-            print("Usage: EchoClient <server-url>")
-            return
-        }
-        let client = try await Client.connect(http: HTTPServerEndpoint(url))
-        do {
-            let result = try await client.callTool("echo", arguments: ["text": "Hello"])
-            print(result.value.content)
-        } catch {
-            await client.close()
-            throw error
-        }
-        await client.close()
-    }
-}
-```
-
-The client uses `2026-07-28` by default. To connect to a server that requires an older revision, pass options such as `HTTPClientOptions(legacyVersion: .v2025_11_25)` to `connect`. Set `negotiateLegacy` to opt into a legacy handshake if the server rejects discovery.
-
-`HTTPServer` binds to IPv4 loopback. Use `allowedOrigins` to control accepted `Origin` header values. Legacy SSE streams and replay use separate settings in `HTTPServerConfiguration`. Replay has size and time limits and is stored in memory. The client can resume supported legacy SSE streams when event IDs are available.
-
-### Authorization
-
-The HTTP client accepts a fixed bearer token over HTTPS or HTTP on a numeric loopback address. For built-in OAuth, configure an `HTTPAuthorizationCoordinator` in `HTTPClientOptions` with the profile for your MCP revision. The application supplies browser integration, selects a trusted authorization server, and configures subject verification. The coordinator keeps credentials in memory. On the server, the application supplies token verification and access policy.
-
-Metadata discovery follows the selected profile. On MCP `2025-11-25` and `2026-07-28`, use `performWithOAuthScopeStepUp` to opt into repeating an operation after requesting additional permissions. Use it for operations that are safe to repeat.
-
-## Contributing
-
-The Russian-language contribution guide covers building from source, reporting bugs, and submitting changes. [CONTRIBUTING.md](CONTRIBUTING.md)
-
-## License
-
-Limb is available under the Apache License 2.0. [LICENSE](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Apache 2.0 license](LICENSE)

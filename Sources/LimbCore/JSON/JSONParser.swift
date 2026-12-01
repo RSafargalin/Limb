@@ -123,7 +123,7 @@ public enum JSON {
     }
 
     private static func validateUTF8(_ bytes: Span<UInt8>) throws(JSONParseError) {
-        if #available(macOS 26, *) {
+        if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
             do {
                 _ = try UTF8Span(validating: bytes)
             } catch {
@@ -439,7 +439,7 @@ func parseNumber(_ bytes: Span<UInt8>, _ index: inout Int) throws(JSONParseError
 private func makeString(_ bytes: Span<UInt8>, _ start: Int, _ end: Int) -> String {
     if start == end { return "" }
     let slice = bytes.extracting(start..<end)
-    if #available(macOS 26, *) {
+    if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
         return String(copying: unsafe UTF8Span(unchecked: slice))
     }
     return slice.withUnsafeBufferPointer { String(decoding: $0, as: UTF8.self) }

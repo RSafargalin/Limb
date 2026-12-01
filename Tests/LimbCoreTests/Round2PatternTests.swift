@@ -309,12 +309,17 @@ private func compileError(_ pattern: String) -> String? {
 
     @Test func handWrittenCrossProductAgreesWithJavaScript() throws {
         let oracle = try #require(ECMAOracle())
+        let bracedSurrogateEscapes: Set<String> = [#"\u{D83D}\u{DE00}"#, #"\uD83D\u{DE00}"#]
         var compared = 0
         var unexplained: [String] = []
         for pattern in Self.crossPatterns {
             let compiled = try? JSONSchema(["pattern": .string(pattern)])
             for string in Self.crossStrings {
-                guard let expected = oracle.verdict(pattern, string) else { continue }
+                guard let oracleExpected = oracle.verdict(pattern, string) else { continue }
+                // Older JavaScriptCore joins these escapes into one code point. ECMA 262
+                // only joins a surrogate pair written as two unbraced four-digit escapes.
+                let expected = bracedSurrogateEscapes.contains(pattern) && oracleExpected == true
+                    ? false : oracleExpected
                 let actual: Bool? = compiled.map { $0.validate(.string(string)) == nil }
                 compared += 1
                 if expected == actual { continue }
@@ -332,11 +337,16 @@ private func compileError(_ pattern: String) -> String? {
     /// Refused patterns: compare only what JavaScript accepts against the documented list.
     @Test func everyRefusalOfAValidPatternIsDocumented() throws {
         let oracle = try #require(ECMAOracle())
-        let undocumented: Set<String> = [#"(?i:a)"#, #"(?-i:a)"#, #"(?<\u0061>x)"#, "(?<a\u{661}>x)", "(?<a\u{200D}>x)"]
+        let inlineModifiers: Set<String> = [#"(?i:a)"#, #"(?-i:a)"#]
+        let inlineModifierVerdict = try #require(oracle.verdict(#"(?i:a)"#, ""))
+        let supportsInlineModifiers = inlineModifierVerdict != nil
+        let undocumented = inlineModifiers.union([#"(?<\u0061>x)"#, "(?<a\u{661}>x)", "(?<a\u{200D}>x)"])
         for pattern in Self.documentedRefusals + Array(undocumented) {
-            var accepted = false
-            if case .some(.some) = oracle.verdict(pattern, "") { accepted = true }
-            #expect(accepted, "JavaScript accepts \(pattern)")
+            if supportsInlineModifiers || !inlineModifiers.contains(pattern) {
+                var accepted = false
+                if case .some(.some) = oracle.verdict(pattern, "") { accepted = true }
+                #expect(accepted, "JavaScript accepts \(pattern)")
+            }
             #expect(compileError(pattern) != nil, "Limb refuses \(pattern)")
         }
         for pattern in Self.invalidUnderTheUFlag where !Self.invalidButAcceptedByJavaScriptCore.contains(pattern) {
