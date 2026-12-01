@@ -11,10 +11,10 @@ private func verifyLegacyInitializerFunctionValue() {
     _ = factory
 }
 
-@Test func httpOptionsDefaultToLimb010ClientIdentity() {
+@Test func httpOptionsDefaultToLimbClientIdentity() {
     for options in [HTTPClientOptions(), HTTPClientOptions(authorizationCoordinator: nil)] {
         #expect(options.clientInfo.name == "Limb")
-        #expect(options.clientInfo.version == "0.1.0")
+        #expect(options.clientInfo.version == "0.1.1")
     }
 }
 

@@ -236,7 +236,8 @@ struct HTTPRequest {
         do {
             var options = configuration.parseOptions
             options.rejectDuplicateKeys = true
-            return .success(try JSON.parseStrict(body.span, options: options))
+            let bytes = body[...]
+            return .success(try JSON.parseStrict(bytes.span, options: options))
         } catch {
             return .failure(.init(.badRequest, id: nil, error: .parseError(error.description)))
         }

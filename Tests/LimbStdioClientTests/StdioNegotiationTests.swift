@@ -12,10 +12,10 @@ private let fixtureCapabilities: JSONObject = [
 
 @Suite(.timeLimit(.minutes(1)))
 struct StdioNegotiationTests {
-    @Test func stdioOptionsDefaultToLimb010ClientIdentity() {
+    @Test func stdioOptionsDefaultToLimbClientIdentity() {
         let options = StdioClientOptions()
         #expect(options.clientInfo.name == "Limb")
-        #expect(options.clientInfo.version == "0.1.0")
+        #expect(options.clientInfo.version == "0.1.1")
     }
 
     @Test func stdioOptionsPreserveExplicitClientIdentity() {

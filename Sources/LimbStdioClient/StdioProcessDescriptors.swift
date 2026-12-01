@@ -76,7 +76,11 @@ struct StdioChild {
                 "posix_spawn_file_actions_adddup2")
         }
         if let directory = configuration.workingDirectory {
-            try checkPOSIX(posix_spawn_file_actions_addchdir(&actions, directory), "posix_spawn_file_actions_addchdir")
+            if #available(macOS 26, *) {
+                try checkPOSIX(posix_spawn_file_actions_addchdir(&actions, directory), "posix_spawn_file_actions_addchdir")
+            } else {
+                try checkPOSIX(posix_spawn_file_actions_addchdir_np(&actions, directory), "posix_spawn_file_actions_addchdir_np")
+            }
         }
 
         var attributes: posix_spawnattr_t?

@@ -295,7 +295,7 @@ private enum R2MMainNamespace {
 }
 
 /// Marked `@available`: lowercase, so `definition` stays as it is.
-@available(macOS 26, *)
+@available(macOS 15, *)
 @Tool
 private struct R2MAvailable { func call() -> String { "available" } }
 

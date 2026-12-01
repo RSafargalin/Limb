@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "LimbInspectorFixture",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v15)],
     traits: [
         .trait(name: "FoundationJSON", description: "Exercise Limb's Foundation JSON codec."),
     ],

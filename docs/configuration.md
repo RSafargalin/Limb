@@ -2,7 +2,7 @@
 
 **English** · [Русский](configuration.ru.md) · [Guide index](README.md)
 
-Options for Limb 0.1.0. KiB and MiB use powers of 1024. Set options before creating the server or connecting the client.
+Options for Limb 0.1.1. KiB and MiB use powers of 1024. Set options before creating the server or connecting the client.
 
 ## ServerConfiguration
 
@@ -199,7 +199,7 @@ Supply a `StdioServer` to `Client.connect(stdio:options:)` on macOS. For the ser
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `clientInfo` | Limb 0.1.0 | Client identity and display metadata |
+| `clientInfo` | Limb 0.1.1 | Client identity and display metadata |
 | `timeout` | 15 s | Launch and negotiation budget |
 | `discoveryTimeout` | 5 s | Initial silent discovery before trying legacy |
 | `maxFrameBytes` | 8 MiB | Bound on incoming and outgoing frames |
@@ -218,7 +218,7 @@ Pass `HTTPServerEndpoint(url)` to `Client.connect(http:options:)`. Select fixed 
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `clientInfo` | Limb 0.1.0 | Identity sent in negotiation and metadata |
+| `clientInfo` | Limb 0.1.1 | Identity sent in negotiation and metadata |
 | `timeout` | 15 s | Discovery or legacy negotiation deadline |
 | `maxPending` | 128 | Outstanding client work limit |
 | `maxFrameBytes` | 8 MiB | Frame and response element bound |

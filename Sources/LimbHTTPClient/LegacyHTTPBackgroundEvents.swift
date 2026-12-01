@@ -202,8 +202,9 @@ extension HTTPClientConfiguration {
                 }
                 let messages: [ClientMessage]
                 do {
+                    let bytes = payload[...]
                     messages = try Self.decodeLegacyFrame(
-                        payload.span, acceptsBatch: legacyProfile?.acceptsBatch == true, responseID: nil)
+                        bytes.span, acceptsBatch: legacyProfile?.acceptsBatch == true, responseID: nil)
                 } catch { throw HTTPBackgroundEventsError.protocolViolation }
                 var reservation: SSEFrameReservation?
                 var reverseFrame: LegacyHTTPReverseFrame?

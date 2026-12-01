@@ -47,6 +47,13 @@ private func equivalentSpellings() -> [String] {
         let composed = "caf\u{E9}"
         let decomposed = "cafe\u{301}"
         #expect(composed == decomposed)  // Swift's view
+        #expect(!composed.isBytewiseEqual(to: decomposed))
+        #expect(!decomposed.isBytewiseEqual(to: composed))
+        let acuteThenCedilla = "a\u{301}\u{327}"
+        let cedillaThenAcute = "a\u{327}\u{301}"
+        #expect(acuteThenCedilla == cedillaThenAcute)
+        #expect(!acuteThenCedilla.isBytewiseEqual(to: cedillaThenAcute))
+        #expect(!"a\u{0}b".isBytewiseEqual(to: "a\u{0}c"))
         #expect(ExactString(composed) != ExactString(decomposed))
         #expect(ExactString(composed) == ExactString("caf\u{E9}"))
         #expect(ExactString(composed).hashValue == ExactString("caf" + "\u{E9}").hashValue)
@@ -56,6 +63,8 @@ private func equivalentSpellings() -> [String] {
         let bridged = NSString(string: "caf\u{E9} \u{1F600}") as String
         var built = ""
         for scalar in "caf\u{E9} \u{1F600}".unicodeScalars { built.unicodeScalars.append(scalar) }
+        #expect(bridged.isBytewiseEqual(to: built))
+        #expect(built.isBytewiseEqual(to: bridged))
         #expect(ExactString(bridged) == ExactString(built))
         #expect(ExactString(bridged).hashValue == ExactString(built).hashValue)
         #expect(Set([ExactString(bridged), ExactString(built), ExactString("caf\u{E9} \u{1F600}")]).count == 1)

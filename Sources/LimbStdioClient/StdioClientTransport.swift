@@ -439,7 +439,8 @@ actor StdioClientTransport: ClientTransport {
                 guard case .frame(let range) = frame else { continue }
                 // The strict parser preserves numbers and rejects duplicate keys under either codec.
                 do {
-                    let value = try JSON.parseStrict(framer.buffer.span.extracting(range))
+                    let bytes = framer.buffer[range]
+                    let value = try JSON.parseStrict(bytes.span)
                     await dispatchFrame(value)
                 } catch {
                     if profile.serverInitiatedRequests {

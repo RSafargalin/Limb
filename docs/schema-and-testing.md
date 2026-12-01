@@ -116,9 +116,9 @@ import PackageDescription
 
 let package = Package(
     name: "CodecExample",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.1.0", traits: ["FoundationJSON"]),
+        .package(url: "https://github.com/RSafargalin/Limb.git", exact: "0.1.1", traits: ["FoundationJSON"]),
     ],
     targets: [
         .executableTarget(name: "CodecExample", dependencies: [.product(name: "Limb", package: "Limb")]),
