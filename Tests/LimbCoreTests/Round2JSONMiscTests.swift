@@ -180,8 +180,9 @@ private func round2FirstInvalidUTF8(_ bytes: [UInt8]) -> Int? {
 
 /// "kind@offset" for a parse that fails, "parsed" for one that does not.
 private func round2Failure(_ bytes: [UInt8], span: Bool = false) -> String {
+    let borrowed = span ? ([0xFF] + bytes + [0xFF]).dropFirst().dropLast() : bytes[...]
     do {
-        _ = span ? try JSON.parse(bytes.span) : try JSON.parse(bytes)
+        _ = span ? try JSON.parse(borrowed.span) : try JSON.parse(bytes)
         return "parsed"
     } catch {
         return "\(error.kind)@\(error.offset)"

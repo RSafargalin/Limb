@@ -121,17 +121,29 @@ private let initialize2025_11_25 =
         #expect(Self.isEmptyResult(peer.send(#"{"jsonrpc":"2.0","id":"after","method":"ping"}"#), id: #""after""#))
     }
 
-    @Test func invalidUTF8IsAParseError() throws {
+    @Test(arguments: [false, true])
+    func invalidUTF8IsAParseError(span: Bool) throws {
         let peer = try legacyPeer()
         let prefix = Array(#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":""#.utf8)
         let suffix = Array(#""}}"#.utf8)
+        func send(_ frame: [UInt8]) -> [String] {
+            if span {
+                // Exclude invalid padding from both ends of the borrowed frame.
+                let padded = [0xFF] + frame + [0xFF]
+                let borrowed = padded.dropFirst().dropLast()
+                peer.connection.receive(borrowed.span)
+                return peer.take()
+            }
+            return peer.send(bytes: frame)
+        }
         for bad in [[0xFF], [0xC3], [0xC0, 0xAF], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0x80]] as [[UInt8]] {
-            let replies = peer.send(bytes: prefix + bad + suffix)
+            let replies = send(prefix + bad + suffix)
             try #require(replies.count == 1, "\(bad): \(replies)")
             #expect(replies[0].contains(#""code":-32700"#), "\(bad): \(replies[0])")
             #expect(IndependentProtocolRawPeer.idText(of: replies[0]) == "null")
         }
-        #expect(Self.isEmptyResult(peer.send(#"{"jsonrpc":"2.0","id":"after","method":"ping"}"#), id: #""after""#))
+        let ping = Array(#"{"jsonrpc":"2.0","id":"after","method":"ping"}"#.utf8)
+        #expect(Self.isEmptyResult(send(ping), id: #""after""#))
     }
 
     // MARK: The id

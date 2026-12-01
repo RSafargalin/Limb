@@ -635,8 +635,10 @@ public struct ExactString: Hashable, Sendable {
     public static func == (lhs: ExactString, rhs: ExactString) -> Bool { lhs.text.isBytewiseEqual(to: rhs.text) }
 
     public func hash(into hasher: inout Hasher) {
-        text.utf8Span.span.withUnsafeBufferPointer { buffer in
-            unsafe hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+        text.withUTF8ByteSpan { span in
+            span.withUnsafeBufferPointer { buffer in
+                unsafe hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+            }
         }
     }
 }
@@ -649,16 +651,18 @@ extension String {
     /// different object keys, and treating them as one would let two members collapse into one.
     @inlinable
     public func isBytewiseEqual(to other: String) -> Bool {
-        let left = utf8Span.span
-        let right = other.utf8Span.span
-        let count = left.count
-        guard count == right.count else { return false }
-        var index = 0
-        while index < count {
-            if left[index] != right[index] { return false }
-            index &+= 1
+        withUTF8ByteSpan { left in
+            other.withUTF8ByteSpan { right in
+                let count = left.count
+                guard count == right.count else { return false }
+                var index = 0
+                while index < count {
+                    if left[index] != right[index] { return false }
+                    index &+= 1
+                }
+                return true
+            }
         }
-        return true
     }
 }
 

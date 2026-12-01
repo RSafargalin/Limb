@@ -1310,8 +1310,8 @@ extension BuiltinOAuthWireContractTests {
             .grant(access: "token-\($0)", refresh: nil, scope: "old.permission new.permission")
         }) { fixture, peer, host, session in
             let client = try await authorizedClient(fixture, session)
+            let visits = Mutex(0)
             do {
-                let visits = Mutex(0)
                 fixture.serveProtectedOperation { _, origin, _ in
                     let ordinal = visits.withLock { value in
                         value += 1

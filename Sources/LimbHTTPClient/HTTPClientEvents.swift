@@ -37,8 +37,9 @@ extension HTTPClientConfiguration {
                     start = chunk.index(after: separator)
                     total += 1
                     guard let payload = try parser.push(chunk[separator]) else { continue }
+                    let frame = payload[...]
                     let message: ClientMessage
-                    do { message = try ClientMessage.decode(payload.span) }
+                    do { message = try ClientMessage.decode(frame.span) }
                     catch { throw HTTPExchangeFailure.protocolViolation }
                     if let terminal = try await stream.process(message) {
                         return HTTPPostResult(terminal: terminal, wireBytes: total, receivedAt: receivedAt)

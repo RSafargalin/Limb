@@ -109,7 +109,7 @@ private func registrationError(_ body: () throws -> Server) -> RegistrationError
             if includeBeta { IMRegBeta() }
             if excluded { IMRegSharedOne() } else { IMRegSharedTwo() }
             for _ in 0..<0 { IMRegAlphaUppercase() }
-            if #available(macOS 26, *) { IMRegAlphaUppercase() }
+            if #available(macOS 15, *) { IMRegAlphaUppercase() }
         }
         let client = TestClient(server)
         let names = try await client.request("tools/list")["result"]?["tools"]?.arrayValue?.compactMap { $0["name"]?.stringValue }

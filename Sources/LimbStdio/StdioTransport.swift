@@ -532,7 +532,8 @@ final class StdioSession: Sendable {
             while let event = framer.next() {
                 switch event {
                 case .frame(let range):
-                    connection.receive(framer.buffer.span.extracting(range))
+                    let bytes = framer.buffer[range]
+                    connection.receive(bytes.span)
                 case .oversized:
                     if !connection.receivedOversizedFrame() {
                         diagnostics("stdio: closing after repeated oversized frames")

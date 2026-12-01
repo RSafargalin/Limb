@@ -77,7 +77,8 @@ struct HTTPClientConfiguration: Sendable {
     static func identity(for info: Implementation, profile: RevisionProfile) throws -> JSONValue {
         var identity = JSONWriter()
         info.encode(to: &identity, profile: profile)
-        return try JSON.parseStrict(identity.bytes.span)
+        let bytes = identity.bytes[...]
+        return try JSON.parseStrict(bytes.span)
     }
 
     func prepare(
@@ -238,9 +239,10 @@ struct HTTPClientConfiguration: Sendable {
         defer { bytes.release(payload.count) }
         try await readPostPayload(response.body, into: &payload)
         guard length == nil || length == payload.count else { throw HTTPExchangeFailure.lost }
+        let frame = payload[...]
         let value: JSONValue
         do {
-            value = try JSON.parseStrict(payload.span)
+            value = try JSON.parseStrict(frame.span)
         } catch {
             switch error.kind {
             case .duplicateKey, .depthLimitExceeded, .nodeLimitExceeded:
@@ -249,7 +251,8 @@ struct HTTPClientConfiguration: Sendable {
                 throw HTTPExchangeFailure.protocolViolation
             case .trailingData:
                 // A complete JSON prefix can still identify a malformed modern response.
-                if let prefix = try? JSON.parseStrict(payload.span.extracting(0..<error.offset)),
+                let prefixBytes = frame[..<error.offset]
+                if let prefix = try? JSON.parseStrict(prefixBytes.span),
                    Self.hasDiscoveryErrorCode(prefix) {
                     throw HTTPExchangeFailure.protocolViolation
                 }
@@ -555,15 +558,16 @@ extension HTTPClientConfiguration {
         try await readPostPayload(body, into: &payload, byteLimit: byteLimit)
         let receivedAt = byteLimit == nil ? nil : ContinuousClock.now
         guard !payload.isEmpty else { throw emptyIsMalformed ? HTTPExchangeFailure.protocolViolation : .lost }
+        let frame = payload[...]
         do {
             if let batchResponseID {
-                let messages = try Self.decodeLegacyFrame(payload.span, acceptsBatch: true, responseID: batchResponseID)
+                let messages = try Self.decodeLegacyFrame(frame.span, acceptsBatch: true, responseID: batchResponseID)
                 guard messages.count == 1, case .response = messages[0] else {
                     throw HTTPExchangeFailure.protocolViolation
                 }
                 return (messages[0], payload.count, receivedAt)
             }
-            return (try ClientMessage.decode(payload.span), payload.count, receivedAt)
+            return (try ClientMessage.decode(frame.span), payload.count, receivedAt)
         } catch {
             throw HTTPExchangeFailure.protocolViolation
         }

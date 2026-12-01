@@ -5,7 +5,7 @@ import Testing
 private func decodeMessage(
     _ text: String, options: JSONParseOptions = .default
 ) throws(ClientMessageError) -> ClientMessage {
-    let bytes = Array(text.utf8)
+    let bytes = Array(text.utf8)[...]
     return try ClientMessage.decode(bytes.span, options: options)
 }
 
@@ -154,8 +154,9 @@ struct ClientMessageTests {
     @Test func malformedUTF8IsRejectedBeforeEnvelopeClassification() {
         let prefix = Array(#"{"jsonrpc":"2.0","method":""#.utf8)
         let bytes = prefix + [0xC0, 0xAF] + Array(#""}"#.utf8)
+        let frame = bytes[...]
         do {
-            _ = try ClientMessage.decode(bytes.span)
+            _ = try ClientMessage.decode(frame.span)
             Issue.record("Decoded invalid UTF-8")
         } catch {
             guard case .invalidJSON(let parseError) = error else {
@@ -163,6 +164,7 @@ struct ClientMessageTests {
                 return
             }
             #expect(parseError.kind == .invalidUTF8)
+            #expect(parseError.offset == prefix.count)
         }
     }
 
